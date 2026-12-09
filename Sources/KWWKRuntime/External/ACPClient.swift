@@ -251,11 +251,11 @@ public final class ACPClient: Sendable {
             } catch {
                 // Handled by failAllPending below.
             }
+            let redactedTail = self.flatMap { ACPRuntimeSession.formatStderrTail($0.supervisor.stderrTail) }
             self?.failAllPending(
                 RuntimeError.processFailed(
-                    self?.supervisor.stderrTail.isEmpty == false
-                        ? "ACP process closed: \(self?.supervisor.stderrTail ?? "")"
-                        : "ACP process closed unexpectedly"
+                    redactedTail.map { "ACP process closed: \($0)" }
+                        ?? "ACP process closed unexpectedly"
                 )
             )
             self?.updatesContinuation.finish()
@@ -804,6 +804,10 @@ public final class ACPClient: Sendable {
 
     // MARK: - Platform-independent ACP session update parsing
 
+    /// Prefix applied to synthesized tool-call IDs when an ACP `tool_call`
+    /// notification omits or leaves `toolCallId` empty.
+    public static let syntheticToolCallIDPrefix = "acp-synthetic-"
+
     /// Parse an ACP `session/update` notification payload into strongly typed
     /// session updates.
     public static func parseSessionUpdates(_ params: JSONValue) -> [ACPSessionUpdate] {
@@ -820,8 +824,10 @@ public final class ACPClient: Sendable {
             return extractContentUpdates(from: update["content"], isThinking: true)
 
         case "tool_call":
-            let rawId = stringValue(update["toolCallId"])
-            let id = (rawId?.isEmpty == false) ? rawId! : UUID().uuidString.lowercased()
+            let rawId = stringValue(update["toolCallId"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let id = (rawId?.isEmpty == false)
+                ? rawId!
+                : "\(Self.syntheticToolCallIDPrefix)\(UUID().uuidString.lowercased())"
             let name = resolveToolName(from: update)
             let rawInput = update["rawInput"] ?? update["arguments"] ?? .object([:])
             let status = stringValue(update["status"])?.lowercased() ?? ""
@@ -845,7 +851,7 @@ public final class ACPClient: Sendable {
             guard isTerminalToolStatus(status) else {
                 return [.raw(params)]
             }
-            let id = stringValue(update["toolCallId"]) ?? ""
+            let id = stringValue(update["toolCallId"])?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             let name = resolveToolName(from: update)
             let (output, images) = extractToolOutput(from: update)
             return [.toolCallEnd(

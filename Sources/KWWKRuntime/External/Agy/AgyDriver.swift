@@ -41,6 +41,8 @@ public struct AgyDriverConfig: Sendable {
     public var stopHookGraceSeconds: TimeInterval
     /// Pass `--dangerously-skip-permissions` to `agy acp` so headless ACP turns
     /// auto-approve tool permissions without secondary review-guardian calls.
+    /// Defaults to `true` when `permissionHandler == nil`, and `false` when an
+    /// explicit `permissionHandler` is supplied (unless explicitly overridden).
     public var dangerouslySkipPermissions: Bool
     /// Optional `--log-file <path>` passed to `agy acp` for CLI diagnostics.
     public var logFilePath: String?
@@ -58,7 +60,7 @@ public struct AgyDriverConfig: Sendable {
         skillsBudgetBytes: Int = AgySkillsMaterializer.defaultBudgetBytes,
         permissionHandler: (@Sendable (ACPRequestPermissionParams) async -> ACPPermissionOutcome)? = nil,
         stopHookGraceSeconds: TimeInterval = 2.0,
-        dangerouslySkipPermissions: Bool = true,
+        dangerouslySkipPermissions: Bool? = nil,
         logFilePath: String? = nil
     ) {
         self.binary = binary
@@ -73,7 +75,7 @@ public struct AgyDriverConfig: Sendable {
         self.skillsBudgetBytes = skillsBudgetBytes
         self.permissionHandler = permissionHandler
         self.stopHookGraceSeconds = max(0, stopHookGraceSeconds)
-        self.dangerouslySkipPermissions = dangerouslySkipPermissions
+        self.dangerouslySkipPermissions = dangerouslySkipPermissions ?? (permissionHandler == nil)
         self.logFilePath = logFilePath
     }
 }
@@ -326,10 +328,13 @@ public final class AgyDriver: RuntimeDriver {
            !config.extraArgs.contains("--dangerously-skip-permissions") {
             args.append("--dangerously-skip-permissions")
         }
+        let hasExplicitLogFile: ([String]) -> Bool = { list in
+            list.contains { $0 == "--log-file" || $0.hasPrefix("--log-file=") }
+        }
         if let logFilePath = driverConfig.logFilePath?.trimmingCharacters(in: .whitespacesAndNewlines),
            !logFilePath.isEmpty,
-           !driverConfig.extraArgs.contains("--log-file"),
-           !config.extraArgs.contains("--log-file") {
+           !hasExplicitLogFile(driverConfig.extraArgs),
+           !hasExplicitLogFile(config.extraArgs) {
             args.append(contentsOf: ["--log-file", logFilePath])
         }
         args.append(contentsOf: driverConfig.extraArgs)

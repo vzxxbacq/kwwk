@@ -1232,6 +1232,80 @@ struct ExternalRuntimeTests {
                 .toolCallEnd(id: "tc-\(status)", name: "slow_op", output: "", images: [], isError: true),
             ])
         }
+
+        // 5. Missing or empty `toolCallId` on `tool_call` gets the synthetic prefix.
+        for missingIdUpdate: [String: JSONValue] in [
+            ["sessionUpdate": .string("tool_call"), "name": .string("anon_tool")],
+            ["sessionUpdate": .string("tool_call"), "toolCallId": .string(""), "name": .string("anon_tool")],
+            ["sessionUpdate": .string("tool_call"), "toolCallId": .string("   "), "name": .string("anon_tool")],
+        ] {
+            let parsed = ACPClient.parseSessionUpdates(.object(["update": .object(missingIdUpdate)]))
+            #expect(parsed.count == 1)
+            if case .toolCallStart(let id, let name, _) = parsed.first {
+                #expect(id.hasPrefix(ACPClient.syntheticToolCallIDPrefix))
+                #expect(name == "anon_tool")
+            } else {
+                Issue.record("Expected synthetic .toolCallStart, got \(parsed)")
+            }
+        }
+    }
+
+    @Test("ACPRuntimeSession.formatStderrTail redacts credentials BEFORE truncating at maxChars boundary")
+    func acpFormatStderrTailRedactsBeforeTruncating() throws {
+        // 1. All supported credential shapes are redacted while normal diagnostics remain intact.
+        let sample = """
+        ERR_DIAG: MODEL_CAPACITY_EXHAUSTED retry=3
+        Authorization: Bearer tok_loopback_secret_alpha_12345
+        {"authorization":"Bearer json_auth_secret_67890","api_key":"sk_json_key_11111","access_token":"ya29.a0AfSecretAccessToken22222","refresh_token":"1//0gSecretRefreshToken33333"}
+        GET https://example.test/v1?key=AIzaSyQueryKeySecret44444&token=query_tok_secret_55555&alt=json
+        GEMINI_API_KEY=env_secret_66666 raw_oauth=ya29.StandaloneOAuth77777 raw_refresh=1//0gStandaloneRefresh88888
+        """
+        let redacted = try #require(ACPRuntimeSession.formatStderrTail(sample, maxChars: 2_000))
+        #expect(redacted.contains("MODEL_CAPACITY_EXHAUSTED retry=3"))
+        #expect(redacted.contains("&alt=json"))
+        for secret in [
+            "tok_loopback_secret_alpha_12345",
+            "json_auth_secret_67890",
+            "sk_json_key_11111",
+            "ya29.a0AfSecretAccessToken22222",
+            "a0AfSecretAccessToken22222",
+            "1//0gSecretRefreshToken33333",
+            "0gSecretRefreshToken33333",
+            "AIzaSyQueryKeySecret44444",
+            "query_tok_secret_55555",
+            "env_secret_66666",
+            "ya29.StandaloneOAuth77777",
+            "StandaloneOAuth77777",
+            "1//0gStandaloneRefresh88888",
+            "0gStandaloneRefresh88888",
+        ] {
+            #expect(!redacted.contains(secret), "Secret leaked into stderr tail: \(secret)")
+        }
+
+        // 2. Boundary cases: place each credential right across the 1000-char suffix cut
+        // so truncating BEFORE redacting would slice off the prefix ("Bearer ", "ya29.",
+        // "\"access_token\":\"") and leak raw secret bytes.
+        let boundaryCases: [(label: String, secretPrefix: String, secretBody: String)] = [
+            ("bearer", "Authorization: Bearer ", "BOUNDARY_BEARER_SECRET_XYZ987654321"),
+            ("ya29", "ya29.", "BOUNDARY_YA29_SECRET_ABC123456789"),
+            ("json_access_token", "{\"access_token\":\"", "BOUNDARY_JSON_ACCESS_SECRET_LMN456789\"}"),
+            ("refresh_token", "1//", "BOUNDARY_REFRESH_SECRET_QRS654321"),
+        ]
+        for item in boundaryCases {
+            let maxChars = 1_000
+            // Place the secret so `raw.suffix(maxChars)` cuts right through `secretPrefix`
+            // (keeping only its final 1 character plus all of `secretBody`).
+            let trailingPadding = String(repeating: "z", count: maxChars - item.secretBody.count - 2)
+            let leadingPadding = String(repeating: "a", count: 300) + "\n"
+            let raw = leadingPadding + item.secretPrefix + item.secretBody + "\n" + trailingPadding
+            #expect(!String(raw.suffix(maxChars)).contains(item.secretPrefix), "\(item.label): test setup must straddle the suffix boundary")
+            let formatted = try #require(ACPRuntimeSession.formatStderrTail(raw, maxChars: maxChars))
+            #expect(formatted.hasPrefix("…"), "\(item.label): expected truncation ellipsis")
+            #expect(formatted.count <= maxChars + 1, "\(item.label): exceeded maxChars + ellipsis")
+            let rawSecretCore = item.secretBody.replacingOccurrences(of: "\"}", with: "")
+            #expect(!formatted.contains(rawSecretCore), "\(item.label): secret leaked across truncation boundary!")
+            #expect(formatted.contains("[redacted]"), "\(item.label): expected redaction marker")
+        }
     }
 
     @Test("ACPRuntimeSession evicts zombie client on exhausted stall, preserves stderrTail, skips replay after tool calls, and reconnects on next turn")
@@ -1483,6 +1557,26 @@ struct ExternalRuntimeTests {
                 time.sleep(30)
                 return
 
+            if text == "MISSING_ID_TOOL_THEN_HANG":
+                # Non-terminal tool_call with omitted toolCallId gets synthetic ID and MUST NOT disarm watchdog.
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call", "name": "missing_id_tool", "status": "in_progress"}
+                }})
+                time.sleep(30)
+                return
+
+            if text == "OUT_OF_ORDER_TERMINAL_THEN_START_HANG":
+                # Out-of-order terminal tool_call_update arrives before late non-terminal tool_call;
+                # late start MUST NOT re-insert tcOOO into activeToolCallIDs so watchdog stays armed.
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tcOOO", "name": "ooo_tool", "status": "completed", "rawOutput": "done"}
+                }})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": "tcOOO", "name": "ooo_tool", "status": "in_progress"}
+                }})
+                time.sleep(30)
+                return
+
             if text == "LONG_MCP_WITHOUT_ACP_TOOL_CALL":
                 # Invoke slow host MCP tool (> stallTimeoutMs) WITHOUT emitting any ACP tool_call notification.
                 called = call_mcp("tools/call", {"name": "slow_host_op", "arguments": {}})
@@ -1554,6 +1648,16 @@ struct ExternalRuntimeTests {
         // Case B: Terminal initial tool_call + cancelled tool_call_update MUST NOT leak activeToolCallIDs.
         await #expect(throws: RuntimeError.stalled(timeoutMs: 350)) {
             try await session.sendPrompt("CANCELLED_AND_TERMINAL_THEN_HANG")
+        }
+
+        // Case D: Missing-id non-terminal tool_call MUST NOT leak a synthetic ID into activeToolCallIDs.
+        await #expect(throws: RuntimeError.stalled(timeoutMs: 350)) {
+            try await session.sendPrompt("MISSING_ID_TOOL_THEN_HANG")
+        }
+
+        // Case E: Out-of-order terminal update before late start MUST NOT re-insert into activeToolCallIDs.
+        await #expect(throws: RuntimeError.stalled(timeoutMs: 350)) {
+            try await session.sendPrompt("OUT_OF_ORDER_TERMINAL_THEN_START_HANG")
         }
 
         await session.close()
@@ -1636,6 +1740,75 @@ struct ExternalRuntimeTests {
         #expect(customArgs.indices.contains(logIdx + 1))
         #expect(customArgs[logIdx + 1] == customLog)
         await customSession.close()
+
+        // 3. Explicit permissionHandler defaults dangerouslySkipPermissions to false, while
+        // explicit permissionHandler + dangerouslySkipPermissions: true opts back in.
+        let handler: @Sendable (ACPRequestPermissionParams) async -> ACPPermissionOutcome = { _ in .cancelled }
+        let noHandlerConfig = AgyDriverConfig(binary: fakeAgy.path)
+        #expect(noHandlerConfig.dangerouslySkipPermissions == true)
+
+        let withHandlerConfig = AgyDriverConfig(
+            binary: fakeAgy.path,
+            wireStopHook: false,
+            materializeSkills: false,
+            permissionHandler: handler
+        )
+        #expect(withHandlerConfig.dangerouslySkipPermissions == false)
+        let withHandlerSession = try await AgyDriver(config: withHandlerConfig).openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high"
+        ))
+        let withHandlerArgs = try JSONDecoder().decode([String].self, from: try Data(contentsOf: argsDump))
+        #expect(!withHandlerArgs.contains("--dangerously-skip-permissions"))
+        await withHandlerSession.close()
+
+        let withHandlerAndOverrideConfig = AgyDriverConfig(
+            binary: fakeAgy.path,
+            wireStopHook: false,
+            materializeSkills: false,
+            permissionHandler: handler,
+            dangerouslySkipPermissions: true
+        )
+        #expect(withHandlerAndOverrideConfig.dangerouslySkipPermissions == true)
+        let withOverrideSession = try await AgyDriver(config: withHandlerAndOverrideConfig).openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high"
+        ))
+        let withOverrideArgs = try JSONDecoder().decode([String].self, from: try Data(contentsOf: argsDump))
+        #expect(withOverrideArgs.contains("--dangerously-skip-permissions"))
+        await withOverrideSession.close()
+
+        // 4. `--log-file=<path>` in driverConfig.extraArgs or sessionConfig.extraArgs is NOT duplicated.
+        let equalsLogArg = "--log-file=\(tmp.appendingPathComponent("override.log").path)"
+        let equalsDriver = AgyDriver(config: AgyDriverConfig(
+            binary: fakeAgy.path,
+            extraArgs: [equalsLogArg],
+            wireStopHook: false,
+            materializeSkills: false,
+            logFilePath: customLog
+        ))
+        let equalsSession = try await equalsDriver.openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high"
+        ))
+        let equalsArgs = try JSONDecoder().decode([String].self, from: try Data(contentsOf: argsDump))
+        #expect(equalsArgs.filter { $0 == "--log-file" || $0.hasPrefix("--log-file=") } == [equalsLogArg])
+        await equalsSession.close()
+
+        let sessionEqualsDriver = AgyDriver(config: AgyDriverConfig(
+            binary: fakeAgy.path,
+            wireStopHook: false,
+            materializeSkills: false,
+            logFilePath: customLog
+        ))
+        let sessionEqualsSession = try await sessionEqualsDriver.openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high",
+            extraArgs: [equalsLogArg]
+        ))
+        let sessionEqualsArgs = try JSONDecoder().decode([String].self, from: try Data(contentsOf: argsDump))
+        #expect(sessionEqualsArgs.filter { $0 == "--log-file" || $0.hasPrefix("--log-file=") } == [equalsLogArg])
+        await sessionEqualsSession.close()
     }
 }
 

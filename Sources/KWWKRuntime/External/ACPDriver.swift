@@ -178,6 +178,7 @@ public final class ACPRuntimeSession: RuntimeSession {
         var inFlightTurnId: UInt64?
         var cancelledTurnId: UInt64?
         var activeToolCallIDs: Set<String> = []
+        var completedToolCallIDs: Set<String> = []
         var turnHadToolCalls = false
         var stopHookEnabled = false
         var stopHookIdle: Bool?
@@ -285,7 +286,10 @@ public final class ACPRuntimeSession: RuntimeSession {
                 state.withLockedValue { $0.extraEnv = env }
             }
             try await spawnAndOpenACP(preferResume: resumeExisting)
-            state.withLockedValue { $0.hasConnected = true }
+            try state.withLockedValue { state in
+                if state.closed { throw RuntimeError.sessionClosed }
+                state.hasConnected = true
+            }
         } catch {
             await loopbackServer.stop()
             if let onCleanup {
@@ -470,6 +474,7 @@ public final class ACPRuntimeSession: RuntimeSession {
     public func abort() async {
         let (client, sessionId) = state.withLockedValue { state -> (ACPClient?, String) in
             state.activeToolCallIDs.removeAll()
+            state.completedToolCallIDs.removeAll()
             if state.stopHookEnabled {
                 state.stopHookIdle = true
                 state.stopHookSignal = .idle
@@ -490,6 +495,7 @@ public final class ACPRuntimeSession: RuntimeSession {
             state.inFlightTurnId = nil
             state.cancelledTurnId = nil
             state.activeToolCallIDs.removeAll()
+            state.completedToolCallIDs.removeAll()
             if state.stopHookEnabled {
                 state.stopHookIdle = true
                 state.stopHookSignal = .idle
@@ -585,6 +591,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                 state.promptInFlight = false
                 state.inFlightTurnId = nil
                 state.activeToolCallIDs.removeAll()
+                state.completedToolCallIDs.removeAll()
                 if state.stopHookEnabled {
                     state.stopHookIdle = true
                     state.stopHookSignal = .idle
@@ -623,16 +630,20 @@ public final class ACPRuntimeSession: RuntimeSession {
                             state.client = nil
                         }
                         state.activeToolCallIDs.removeAll()
+                        state.completedToolCallIDs.removeAll()
                         return t
                     }
                     oldUpdates?.cancel()
                     await deadClient.close(graceMs: 300)
                 }
                 try await spawnAndOpenACP(preferResume: true)
-                guard let respawned = state.withLockedValue({ $0.client }) else {
-                    throw RuntimeError.notConnected
+                client = try state.withLockedValue { state in
+                    if state.closed { throw RuntimeError.sessionClosed }
+                    guard let respawned = state.client else {
+                        throw RuntimeError.notConnected
+                    }
+                    return respawned
                 }
-                client = respawned
             }
 
             let (sessionId, turnId): (String, UInt64) = state.withLockedValue { state in
@@ -641,6 +652,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                 state.inFlightTurnId = tid
                 state.promptInFlight = true
                 state.activeToolCallIDs.removeAll()
+                state.completedToolCallIDs.removeAll()
                 state.turnHadToolCalls = false
                 state.accumulatedAssistantText = ""
                 if state.stopHookEnabled {
@@ -692,6 +704,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                         state.inFlightTurnId = nil
                     }
                     state.activeToolCallIDs.removeAll()
+                    state.completedToolCallIDs.removeAll()
                     state.lastTurnEndedAt = Date()
                 }
             }
@@ -756,6 +769,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                             state.client = nil
                         }
                         state.activeToolCallIDs.removeAll()
+                        state.completedToolCallIDs.removeAll()
                         state.lastStderrTail = stderrTail
                         return (hadTools, closed, t)
                     }
@@ -831,13 +845,42 @@ public final class ACPRuntimeSession: RuntimeSession {
         client?.touchActivity()
     }
 
-    private static func formatStderrTail(_ raw: String, maxChars: Int = 1_000) -> String? {
+    private static let stderrRedactionRules: [(regex: NSRegularExpression, template: String)] = [
+        // HTTP Bearer tokens (including OAuth access tokens and loopback MCP bearer tokens).
+        (#"(?i)\b(bearer\s+)[A-Za-z0-9._~+/-]+=*"#, "$1[redacted]"),
+        // JSON credential fields ("authorization", "api_key", "access_token", "refresh_token", etc.).
+        (#"(?i)("(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)("|$)"#, "$1[redacted]$3"),
+        // Query parameters and environment variable assignments for keys/tokens.
+        (#"(?i)((?:^|[?&;\s,(\[{])(?:[A-Za-z0-9_.-]*[_.-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|key|token)\s*=\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s&'"\],)};]+)"#, "$1[redacted]"),
+        // Google OAuth access tokens (ya29.<token>).
+        (#"(?<![A-Za-z0-9])ya29\.[A-Za-z0-9._-]+"#, "[redacted]"),
+        // Google OAuth refresh tokens (1//<token>).
+        (#"(?<![A-Za-z0-9._-])1//[A-Za-z0-9._-]+"#, "[redacted]"),
+    ].compactMap { pattern, template in
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        return (regex, template)
+    }
+
+    /// Redact common credential patterns from a raw stderr diagnostic string and
+    /// return its bounded trailing suffix. Redaction runs BEFORE truncation so
+    /// slicing at `maxChars` can never strip a secret's prefix and expose raw
+    /// token bytes.
+    public static func formatStderrTail(_ raw: String, maxChars: Int = 1_000) -> String? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        if trimmed.count <= maxChars {
-            return trimmed
+        let redacted = Self.stderrRedactionRules.reduce(trimmed) { current, rule in
+            let range = NSRange(current.startIndex..<current.endIndex, in: current)
+            return rule.regex.stringByReplacingMatches(
+                in: current,
+                range: range,
+                withTemplate: rule.template
+            )
         }
-        return "…" + String(trimmed.suffix(maxChars))
+        guard maxChars > 0 else { return "…" }
+        if redacted.count <= maxChars {
+            return redacted
+        }
+        return "…" + String(redacted.suffix(maxChars))
     }
 
     private func handleACPUpdate(_ update: ACPSessionUpdate) {
@@ -852,7 +895,9 @@ public final class ACPRuntimeSession: RuntimeSession {
         case .toolCallStart(let id, let name, let args):
             state.withLockedValue { state in
                 state.turnHadToolCalls = true
-                if !id.isEmpty {
+                if !id.isEmpty,
+                   !id.hasPrefix(ACPClient.syntheticToolCallIDPrefix),
+                   !state.completedToolCallIDs.contains(id) {
                     state.activeToolCallIDs.insert(id)
                 }
             }
@@ -861,8 +906,10 @@ public final class ACPRuntimeSession: RuntimeSession {
         case .toolCallEnd(let id, let name, let output, let images, let isError):
             state.withLockedValue { state in
                 state.turnHadToolCalls = true
-                if !id.isEmpty {
+                if !id.isEmpty,
+                   !id.hasPrefix(ACPClient.syntheticToolCallIDPrefix) {
                     state.activeToolCallIDs.remove(id)
+                    state.completedToolCallIDs.insert(id)
                 }
             }
             var blocks: [ToolResultBlock] = []
