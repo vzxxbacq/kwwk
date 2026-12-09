@@ -1149,6 +1149,494 @@ struct ExternalRuntimeTests {
         #expect(!fm.fileExists(atPath: linkURL.path))
         #expect(fm.fileExists(atPath: outsideTarget.appendingPathComponent("secret.txt").path))
     }
+
+    // MARK: - ACP Stall Timeout, Zombie Eviction, No-Replay, Stderr Tail, Tool Accounting & Canonical Names
+
+    @Test("ACPDriverConfig defaults stall timeout to 300s and honors ACP_STALL_MS override")
+    func acpDefaultStallTimeoutAndEnvOverride() {
+        #expect(ACPDriverConfig.resolveDefaultStallMs(environment: [:]) == 300_000)
+        #expect(ACPDriverConfig.resolveDefaultStallMs(environment: ["ACP_STALL_MS": "45000"]) == 45_000)
+        #expect(ACPDriverConfig.resolveDefaultStallMs(environment: ["ACP_STALL_MS": "0"]) == 300_000)
+        #expect(ACPDriverConfig.resolveDefaultStallMs(environment: ["ACP_STALL_MS": "-50"]) == 300_000)
+        #expect(ACPDriverConfig.resolveDefaultStallMs(environment: ["ACP_STALL_MS": "not-a-number"]) == 300_000)
+    }
+
+    @Test("ACPClient.parseSessionUpdates canonicalizes tool names, handles terminal tool_call, and treats cancelled/canceled as terminal")
+    func acpSessionUpdateParsingAndCanonicalToolNames() {
+        // 1. Prefer `name` before `title`.
+        let preferName = ACPClient.parseSessionUpdates(.object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("tc-1"),
+                "name": .string("host_send_message"),
+                "title": .string("MCP Tool ignored_title"),
+                "rawInput": .object(["text": .string("hi")]),
+            ]),
+        ]))
+        #expect(preferName == [
+            .toolCallStart(id: "tc-1", name: "host_send_message", arguments: .object(["text": .string("hi")])),
+        ])
+
+        // 2. Strip `"MCP Tool "` prefix when only `title` (or empty `name`) is supplied.
+        let stripPrefixStart = ACPClient.parseSessionUpdates(.object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("tc-2"),
+                "name": .string(""),
+                "title": .string("MCP Tool host_read_message"),
+            ]),
+        ]))
+        #expect(stripPrefixStart == [
+            .toolCallStart(id: "tc-2", name: "host_read_message", arguments: .object([:])),
+        ])
+
+        let stripPrefixEnd = ACPClient.parseSessionUpdates(.object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call_update"),
+                "toolCallId": .string("tc-2"),
+                "title": .string("MCP Tool host_read_message"),
+                "status": .string("completed"),
+                "rawOutput": .string("ok"),
+            ]),
+        ]))
+        #expect(stripPrefixEnd == [
+            .toolCallEnd(id: "tc-2", name: "host_read_message", output: "ok", images: [], isError: false),
+        ])
+
+        // 3. Initial terminal `tool_call` emits paired start + end so it never leaks as active.
+        let terminalStart = ACPClient.parseSessionUpdates(.object([
+            "update": .object([
+                "sessionUpdate": .string("tool_call"),
+                "toolCallId": .string("tc-3"),
+                "title": .string("MCP Tool quick_tool"),
+                "status": .string("completed"),
+                "rawOutput": .string("instant"),
+            ]),
+        ]))
+        #expect(terminalStart == [
+            .toolCallStart(id: "tc-3", name: "quick_tool", arguments: .object([:])),
+            .toolCallEnd(id: "tc-3", name: "quick_tool", output: "instant", images: [], isError: false),
+        ])
+
+        // 4. `cancelled` and `canceled` in `tool_call_update` are treated as terminal end events.
+        for status in ["cancelled", "canceled"] {
+            let cancelled = ACPClient.parseSessionUpdates(.object([
+                "update": .object([
+                    "sessionUpdate": .string("tool_call_update"),
+                    "toolCallId": .string("tc-\(status)"),
+                    "title": .string("MCP Tool slow_op"),
+                    "status": .string(status),
+                ]),
+            ]))
+            #expect(cancelled == [
+                .toolCallEnd(id: "tc-\(status)", name: "slow_op", output: "", images: [], isError: true),
+            ])
+        }
+    }
+
+    @Test("ACPRuntimeSession evicts zombie client on exhausted stall, preserves stderrTail, skips replay after tool calls, and reconnects on next turn")
+    func acpStallZombieEvictionNoReplayAfterToolAndStderrTail() async throws {
+        guard let python = Self.pythonPath else { return }
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("kwwk-acp-stall-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let stateFile = tmp.appendingPathComponent("state.json")
+        let fakeACPScript = """
+        #!\(python)
+        import json, os, sys, threading, time
+
+        STATE_FILE = \(String(reflecting: stateFile.path))
+        lock = threading.Lock()
+
+        def update_state(fn):
+            data = {"spawns": 0, "prompts": {}}
+            if os.path.exists(STATE_FILE):
+                with open(STATE_FILE) as f:
+                    data = json.load(f)
+            fn(data)
+            with open(STATE_FILE, "w") as f:
+                json.dump(data, f)
+            return data
+
+        update_state(lambda d: d.__setitem__("spawns", d["spawns"] + 1))
+
+        def send(obj):
+            with lock:
+                sys.stdout.write(json.dumps(obj) + "\\n")
+                sys.stdout.flush()
+
+        def handle_prompt(mid, params):
+            blocks = params.get("prompt") or []
+            text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+            def bump(d):
+                d["prompts"][text] = d["prompts"].get(text, 0) + 1
+            update_state(bump)
+
+            if text == "STALL_WITH_STDERR":
+                sys.stderr.write("ERR_DIAG: MODEL_CAPACITY_EXHAUSTED retry=3\\n")
+                sys.stderr.flush()
+                time.sleep(30)
+                return
+
+            if text == "TOOL_THEN_STALL":
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {
+                        "sessionUpdate": "tool_call",
+                        "toolCallId": "tc-side-effect",
+                        "title": "MCP Tool write_record",
+                        "status": "in_progress",
+                        "rawInput": {"id": 1}
+                    }
+                }})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {
+                        "sessionUpdate": "tool_call_update",
+                        "toolCallId": "tc-side-effect",
+                        "title": "MCP Tool write_record",
+                        "status": "completed",
+                        "rawOutput": "wrote"
+                    }
+                }})
+                sys.stderr.write("ERR_AFTER_TOOL: upstream stream dropped\\n")
+                sys.stderr.flush()
+                time.sleep(30)
+                return
+
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"Echo: {text}"}}
+            }})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            mid = msg.get("id")
+            params = msg.get("params") or {}
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+            elif method in ("session/new", "session/resume", "session/load"):
+                sid = params.get("sessionId") or "acp-sess-1"
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "modelId": "test-model"}})
+            elif method == "session/prompt":
+                threading.Thread(target=handle_prompt, args=(mid, params), daemon=True).start()
+        """
+        let fakeACP = try writeExecutableScript(fakeACPScript, name: "fake-acp-stall", in: tmp)
+
+        // Part 1: Exhausted stall recovery preserves stderrTail, evicts zombie client, and lazily reconnects next turn.
+        let driver0 = ACPDriver(config: ACPDriverConfig(
+            runtimeId: .agy,
+            command: fakeACP.path,
+            defaultStallTimeoutMs: 400,
+            maxStallRecoveries: 0
+        ))
+        let session0 = try await driver0.openSession(RuntimeSessionConfig(cwd: tmp.path, model: "test-model"))
+        let events0 = NIOLockedValueBox<[RuntimeEvent]>([])
+        let consumer0 = Task {
+            do {
+                for try await ev in session0.events {
+                    events0.withLockedValue { $0.append(ev) }
+                }
+            } catch {}
+        }
+
+        await #expect(throws: RuntimeError.stalled(timeoutMs: 400)) {
+            try await session0.sendPrompt("STALL_WITH_STDERR")
+        }
+
+        let acpSession0 = try #require(session0 as? ACPRuntimeSession)
+        #expect(acpSession0.lastStderrTail?.contains("MODEL_CAPACITY_EXHAUSTED retry=3") == true)
+
+        // Next turn MUST lazily respawn and succeed (NOT fail with RuntimeError.sessionClosed!).
+        try await session0.sendPrompt("RECOVERED_NEXT_TURN")
+        await session0.close()
+        await consumer0.value
+
+        let recorded0 = events0.withLockedValue { $0 }
+        let errors0 = recorded0.compactMap { if case .error(let msg) = $0 { return msg }; return nil }
+        #expect(errors0.contains(where: { $0.contains("ACP stream stalled after 400ms") && $0.contains("MODEL_CAPACITY_EXHAUSTED retry=3") }))
+        let text0 = recorded0.compactMap { if case .textDelta(let d) = $0 { return d }; return nil }.joined()
+        #expect(text0.contains("Echo: RECOVERED_NEXT_TURN"))
+
+        // Part 2: Stall AFTER tool calls MUST NOT replay the prompt even when maxStallRecoveries > 0.
+        try? fm.removeItem(at: stateFile)
+        let driver2 = ACPDriver(config: ACPDriverConfig(
+            runtimeId: .agy,
+            command: fakeACP.path,
+            defaultStallTimeoutMs: 400,
+            maxStallRecoveries: 2
+        ))
+        let session2 = try await driver2.openSession(RuntimeSessionConfig(cwd: tmp.path, model: "test-model"))
+        let events2 = NIOLockedValueBox<[RuntimeEvent]>([])
+        let consumer2 = Task {
+            do {
+                for try await ev in session2.events {
+                    events2.withLockedValue { $0.append(ev) }
+                }
+            } catch {}
+        }
+
+        await #expect(throws: RuntimeError.stalled(timeoutMs: 400)) {
+            try await session2.sendPrompt("TOOL_THEN_STALL")
+        }
+
+        // Verify prompt was sent strictly once (no side-effect replay).
+        let state2 = try JSONSerialization.jsonObject(with: try Data(contentsOf: stateFile)) as? [String: Any]
+        let prompts2 = state2?["prompts"] as? [String: Int] ?? [:]
+        #expect(prompts2["TOOL_THEN_STALL"] == 1)
+
+        // Subsequent prompt still recovers cleanly via lazy reconnect.
+        try await session2.sendPrompt("AFTER_TOOL_STALL")
+        await session2.close()
+        await consumer2.value
+
+        let recorded2 = events2.withLockedValue { $0 }
+        #expect(recorded2.contains(where: {
+            if case .toolCallStart(let id, let name, _) = $0 { return id == "tc-side-effect" && name == "write_record" }
+            return false
+        }))
+        #expect(recorded2.contains(where: {
+            if case .toolCallEnd(let id, let name, _, false) = $0 { return id == "tc-side-effect" && name == "write_record" }
+            return false
+        }))
+        let errors2 = recorded2.compactMap { if case .error(let msg) = $0 { return msg }; return nil }
+        #expect(errors2.contains(where: { $0.contains("skipping automatic replay") && $0.contains("ERR_AFTER_TOOL: upstream stream dropped") }))
+        let text2 = recorded2.compactMap { if case .textDelta(let d) = $0 { return d }; return nil }.joined()
+        #expect(text2.contains("Echo: AFTER_TOOL_STALL"))
+    }
+
+    @Test("ACPRuntimeSession tracks activeToolCallIDs as a Set (duplicate updates, cancelled tools, terminal tool_call) and keeps watchdog alive during long host MCP calls")
+    func acpActiveToolAccountingAndMCPActivityHeartbeat() async throws {
+        guard let python = Self.pythonPath else { return }
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("kwwk-acp-tools-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let fakeACPScript = """
+        #!\(python)
+        import json, sys, threading, time, urllib.request
+
+        lock = threading.Lock()
+        mcp_info = {}
+
+        def send(obj):
+            with lock:
+                sys.stdout.write(json.dumps(obj) + "\\n")
+                sys.stdout.flush()
+
+        def call_mcp(method, params=None):
+            url = mcp_info["url"]
+            headers = {"Content-Type": "application/json"}
+            for h in mcp_info.get("headers", []):
+                headers[h["name"]] = h["value"]
+            payload = {"jsonrpc": "2.0", "id": 1, "method": method}
+            if params is not None:
+                payload["params"] = params
+            req = urllib.request.Request(url, data=json.dumps(payload).encode(), headers=headers, method="POST")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return json.loads(resp.read().decode())
+
+        def handle_prompt(mid, params):
+            blocks = params.get("prompt") or []
+            text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+
+            if text == "DUPLICATE_TERMINAL_CONCURRENT":
+                # Start tcA and tcB; emit duplicate terminal updates for tcA; keep tcB running past stall timeout!
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": "tcA", "name": "fast_tool"}
+                }})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": "tcB", "name": "slow_tool"}
+                }})
+                for _ in range(2):
+                    send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                        "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tcA", "name": "fast_tool", "status": "completed", "rawOutput": "okA"}
+                    }})
+                time.sleep(0.65)
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tcB", "name": "slow_tool", "status": "completed", "rawOutput": "okB"}
+                }})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "CONCURRENT_OK"}}
+                }})
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                return
+
+            if text == "CANCELLED_AND_TERMINAL_THEN_HANG":
+                # Terminal tool_call + cancelled tool_call_update must leave zero active tool IDs so watchdog fires!
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": "tcTerm", "name": "instant_tool", "status": "completed", "rawOutput": "done"}
+                }})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": "tcCancel", "name": "cancel_tool", "status": "in_progress"}
+                }})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call_update", "toolCallId": "tcCancel", "name": "cancel_tool", "status": "cancelled"}
+                }})
+                time.sleep(30)
+                return
+
+            if text == "LONG_MCP_WITHOUT_ACP_TOOL_CALL":
+                # Invoke slow host MCP tool (> stallTimeoutMs) WITHOUT emitting any ACP tool_call notification.
+                called = call_mcp("tools/call", {"name": "slow_host_op", "arguments": {}})
+                tool_text = called["result"]["content"][0]["text"]
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"MCP_HEARTBEAT:{tool_text}"}}
+                }})
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                return
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            mid = msg.get("id")
+            params = msg.get("params") or {}
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+            elif method in ("session/new", "session/resume", "session/load"):
+                servers = params.get("mcpServers") or []
+                if servers:
+                    mcp_info = servers[0]
+                sid = params.get("sessionId") or "acp-tools-1"
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "modelId": "test-model"}})
+            elif method == "session/prompt":
+                threading.Thread(target=handle_prompt, args=(mid, params), daemon=True).start()
+        """
+        let fakeACP = try writeExecutableScript(fakeACPScript, name: "fake-acp-tools", in: tmp)
+
+        let slowHostTool = AgentTool(
+            name: "slow_host_op",
+            label: "Slow Host Op",
+            description: "Sleeps past ACP stall timeout",
+            parameters: .object(["type": "object"])
+        ) { _, _, _, _ in
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            return AgentToolResult(content: [.text(TextContent(text: "slow-mcp-done"))])
+        }
+
+        let driver = ACPDriver(config: ACPDriverConfig(
+            runtimeId: .agy,
+            command: fakeACP.path,
+            defaultStallTimeoutMs: 350,
+            maxStallRecoveries: 0
+        ))
+        let session = try await driver.openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "test-model",
+            tools: [slowHostTool]
+        ))
+
+        let eventsBox = NIOLockedValueBox<[RuntimeEvent]>([])
+        let consumer = Task {
+            do {
+                for try await ev in session.events {
+                    eventsBox.withLockedValue { $0.append(ev) }
+                }
+            } catch {}
+        }
+
+        // Case A: Duplicate terminal updates for tcA MUST NOT clear tcB from activeToolCallIDs.
+        try await session.sendPrompt("DUPLICATE_TERMINAL_CONCURRENT")
+
+        // Case C: Long host MCP tool keeps watchdog alive even without ACP tool_call notifications.
+        try await session.sendPrompt("LONG_MCP_WITHOUT_ACP_TOOL_CALL")
+
+        // Case B: Terminal initial tool_call + cancelled tool_call_update MUST NOT leak activeToolCallIDs.
+        await #expect(throws: RuntimeError.stalled(timeoutMs: 350)) {
+            try await session.sendPrompt("CANCELLED_AND_TERMINAL_THEN_HANG")
+        }
+
+        await session.close()
+        await consumer.value
+
+        let events = eventsBox.withLockedValue { $0 }
+        let fullText = events.compactMap { if case .textDelta(let d) = $0 { return d }; return nil }.joined()
+        #expect(fullText.contains("CONCURRENT_OK"))
+        #expect(fullText.contains("MCP_HEARTBEAT:slow-mcp-done"))
+    }
+
+    @Test("AgyDriver passes --dangerously-skip-permissions by default and supports opting out plus --log-file")
+    func agyDriverLaunchFlags() async throws {
+        guard let python = Self.pythonPath else { return }
+        let fm = FileManager.default
+        let tmp = fm.temporaryDirectory
+            .appendingPathComponent("kwwk-agy-flags-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try fm.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tmp) }
+
+        let argsDump = tmp.appendingPathComponent("args.json")
+        let fakeAgyScript = """
+        #!\(python)
+        import json, sys
+
+        with open(\(String(reflecting: argsDump.path)), "w") as f:
+            json.dump(sys.argv[1:], f)
+
+        def send(obj):
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            mid = msg.get("id")
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "flags-1", "modelId": "gemini-4-neon-high"}})
+        """
+        let fakeAgy = try writeExecutableScript(fakeAgyScript, name: "fake-agy-flags", in: tmp)
+
+        // 1. Default config passes --dangerously-skip-permissions and omits --log-file.
+        let defaultDriver = AgyDriver(config: AgyDriverConfig(
+            binary: fakeAgy.path,
+            wireStopHook: false,
+            materializeSkills: false
+        ))
+        let defaultSession = try await defaultDriver.openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high"
+        ))
+        let defaultArgs = try JSONDecoder().decode([String].self, from: try Data(contentsOf: argsDump))
+        #expect(defaultArgs.first == "acp")
+        #expect(defaultArgs.contains("--dangerously-skip-permissions"))
+        #expect(!defaultArgs.contains("--log-file"))
+        await defaultSession.close()
+
+        // 2. Explicit dangerouslySkipPermissions: false + logFilePath passes --log-file and omits --dangerously-skip-permissions.
+        let customLog = tmp.appendingPathComponent("agy-acp.log").path
+        let customDriver = AgyDriver(config: AgyDriverConfig(
+            binary: fakeAgy.path,
+            wireStopHook: false,
+            materializeSkills: false,
+            dangerouslySkipPermissions: false,
+            logFilePath: customLog
+        ))
+        let customSession = try await customDriver.openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high"
+        ))
+        let customArgs = try JSONDecoder().decode([String].self, from: try Data(contentsOf: argsDump))
+        #expect(customArgs.first == "acp")
+        #expect(!customArgs.contains("--dangerously-skip-permissions"))
+        let logIdx = try #require(customArgs.firstIndex(of: "--log-file"))
+        #expect(customArgs.indices.contains(logIdx + 1))
+        #expect(customArgs[logIdx + 1] == customLog)
+        await customSession.close()
+    }
 }
 
 #endif

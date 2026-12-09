@@ -216,7 +216,7 @@ public final class ACPClient: Sendable {
     }
 
     public var isRunning: Bool {
-        supervisor.isRunning
+        !state.withLockedValue({ $0.closed }) && supervisor.isRunning
     }
 
     public var pid: Int32 {
@@ -701,101 +701,6 @@ public final class ACPClient: Sendable {
         )
     }
 
-    private static func parseSessionUpdates(_ params: JSONValue) -> [ACPSessionUpdate] {
-        let update = params["update"] ?? params
-        guard case .string(let kind)? = update["sessionUpdate"] else {
-            return [.raw(params)]
-        }
-
-        switch kind {
-        case "agent_message_chunk":
-            return extractContentUpdates(from: update["content"], isThinking: false)
-
-        case "agent_thought_chunk":
-            return extractContentUpdates(from: update["content"], isThinking: true)
-
-        case "tool_call":
-            let id = stringValue(update["toolCallId"]) ?? UUID().uuidString.lowercased()
-            let name = stringValue(update["title"]) ?? stringValue(update["name"]) ?? "tool"
-            let rawInput = update["rawInput"] ?? update["arguments"] ?? .object([:])
-            return [.toolCallStart(id: id, name: name, arguments: rawInput)]
-
-        case "tool_call_update":
-            let status = stringValue(update["status"])?.lowercased() ?? ""
-            guard status == "completed" || status == "failed" || status == "error" else {
-                return [.raw(params)]
-            }
-            let id = stringValue(update["toolCallId"]) ?? ""
-            let name = stringValue(update["title"]) ?? stringValue(update["name"]) ?? "tool"
-            var texts: [String] = []
-            var images: [ImageContent] = []
-            if case .array(let blocks)? = update["content"] {
-                for block in blocks {
-                    let inner = block["content"] ?? block
-                    if case .string(let type)? = inner["type"] {
-                        if type == "text", let t = stringValue(inner["text"]) {
-                            texts.append(t)
-                        } else if type == "image",
-                                  let data = stringValue(inner["data"]),
-                                  let mime = stringValue(inner["mimeType"]) {
-                            images.append(ImageContent(data: data, mimeType: mime))
-                        }
-                    }
-                }
-            }
-            if texts.isEmpty, let rawOutput = update["rawOutput"] {
-                if case .string(let s) = rawOutput {
-                    texts.append(s)
-                } else {
-                    texts.append(rawOutput.acpCompactJSON())
-                }
-            }
-            return [.toolCallEnd(
-                id: id,
-                name: name,
-                output: texts.joined(separator: "\n"),
-                images: images,
-                isError: status == "failed" || status == "error"
-            )]
-
-        default:
-            return [.raw(params)]
-        }
-    }
-
-    private static func extractContentUpdates(from content: JSONValue?, isThinking: Bool) -> [ACPSessionUpdate] {
-        guard let content else { return [] }
-        let items: [JSONValue]
-        if case .array(let arr) = content {
-            items = arr
-        } else {
-            items = [content]
-        }
-        var results: [ACPSessionUpdate] = []
-        for item in items {
-            let type = stringValue(item["type"]) ?? "text"
-            switch type {
-            case "text":
-                if let text = stringValue(item["text"]), !text.isEmpty {
-                    results.append(isThinking ? .thinkingDelta(text) : .textDelta(text))
-                }
-            case "image":
-                if let data = stringValue(item["data"]),
-                   let mime = stringValue(item["mimeType"]) {
-                    results.append(.imageOutput(ImageContent(data: data, mimeType: mime)))
-                }
-            default:
-                break
-            }
-        }
-        return results
-    }
-
-    private static func stringValue(_ value: JSONValue?) -> String? {
-        if case .string(let s)? = value { return s }
-        return nil
-    }
-
     private static func jsonInt(_ value: JSONValue?) -> Int? {
         switch value {
         case .int(let n)?: return n
@@ -896,6 +801,166 @@ public final class ACPClient: Sendable {
     }
 
     #endif
+
+    // MARK: - Platform-independent ACP session update parsing
+
+    /// Parse an ACP `session/update` notification payload into strongly typed
+    /// session updates.
+    public static func parseSessionUpdates(_ params: JSONValue) -> [ACPSessionUpdate] {
+        let update = params["update"] ?? params
+        guard case .string(let kind)? = update["sessionUpdate"] else {
+            return [.raw(params)]
+        }
+
+        switch kind {
+        case "agent_message_chunk":
+            return extractContentUpdates(from: update["content"], isThinking: false)
+
+        case "agent_thought_chunk":
+            return extractContentUpdates(from: update["content"], isThinking: true)
+
+        case "tool_call":
+            let rawId = stringValue(update["toolCallId"])
+            let id = (rawId?.isEmpty == false) ? rawId! : UUID().uuidString.lowercased()
+            let name = resolveToolName(from: update)
+            let rawInput = update["rawInput"] ?? update["arguments"] ?? .object([:])
+            let status = stringValue(update["status"])?.lowercased() ?? ""
+            if isTerminalToolStatus(status) {
+                let (output, images) = extractToolOutput(from: update)
+                return [
+                    .toolCallStart(id: id, name: name, arguments: rawInput),
+                    .toolCallEnd(
+                        id: id,
+                        name: name,
+                        output: output,
+                        images: images,
+                        isError: isErrorToolStatus(status)
+                    ),
+                ]
+            }
+            return [.toolCallStart(id: id, name: name, arguments: rawInput)]
+
+        case "tool_call_update":
+            let status = stringValue(update["status"])?.lowercased() ?? ""
+            guard isTerminalToolStatus(status) else {
+                return [.raw(params)]
+            }
+            let id = stringValue(update["toolCallId"]) ?? ""
+            let name = resolveToolName(from: update)
+            let (output, images) = extractToolOutput(from: update)
+            return [.toolCallEnd(
+                id: id,
+                name: name,
+                output: output,
+                images: images,
+                isError: isErrorToolStatus(status)
+            )]
+
+        default:
+            return [.raw(params)]
+        }
+    }
+
+    /// Resolve a canonical tool name from an ACP `tool_call` / `tool_call_update`
+    /// object, preferring `name` over `title` and stripping a leading
+    /// `"MCP Tool "` prefix when only `title` is supplied.
+    public static func resolveToolName(from update: JSONValue) -> String {
+        if let name = stringValue(update["name"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty {
+            return name
+        }
+        if let title = stringValue(update["title"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !title.isEmpty {
+            let mcpPrefix = "MCP Tool "
+            if title.hasPrefix(mcpPrefix) {
+                let stripped = String(title.dropFirst(mcpPrefix.count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if !stripped.isEmpty {
+                    return stripped
+                }
+            }
+            return title
+        }
+        return "tool"
+    }
+
+    private static func isTerminalToolStatus(_ status: String) -> Bool {
+        switch status {
+        case "completed", "failed", "error", "cancelled", "canceled":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func isErrorToolStatus(_ status: String) -> Bool {
+        switch status {
+        case "failed", "error", "cancelled", "canceled":
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func extractToolOutput(from update: JSONValue) -> (output: String, images: [ImageContent]) {
+        var texts: [String] = []
+        var images: [ImageContent] = []
+        if case .array(let blocks)? = update["content"] {
+            for block in blocks {
+                let inner = block["content"] ?? block
+                if case .string(let type)? = inner["type"] {
+                    if type == "text", let t = stringValue(inner["text"]) {
+                        texts.append(t)
+                    } else if type == "image",
+                              let data = stringValue(inner["data"]),
+                              let mime = stringValue(inner["mimeType"]) {
+                        images.append(ImageContent(data: data, mimeType: mime))
+                    }
+                }
+            }
+        }
+        if texts.isEmpty, let rawOutput = update["rawOutput"] {
+            if case .string(let s) = rawOutput {
+                texts.append(s)
+            } else {
+                texts.append(rawOutput.acpCompactJSON())
+            }
+        }
+        return (texts.joined(separator: "\n"), images)
+    }
+
+    private static func extractContentUpdates(from content: JSONValue?, isThinking: Bool) -> [ACPSessionUpdate] {
+        guard let content else { return [] }
+        let items: [JSONValue]
+        if case .array(let arr) = content {
+            items = arr
+        } else {
+            items = [content]
+        }
+        var results: [ACPSessionUpdate] = []
+        for item in items {
+            let type = stringValue(item["type"]) ?? "text"
+            switch type {
+            case "text":
+                if let text = stringValue(item["text"]), !text.isEmpty {
+                    results.append(isThinking ? .thinkingDelta(text) : .textDelta(text))
+                }
+            case "image":
+                if let data = stringValue(item["data"]),
+                   let mime = stringValue(item["mimeType"]) {
+                    results.append(.imageOutput(ImageContent(data: data, mimeType: mime)))
+                }
+            default:
+                break
+            }
+        }
+        return results
+    }
+
+    private static func stringValue(_ value: JSONValue?) -> String? {
+        if case .string(let s)? = value { return s }
+        return nil
+    }
 }
 
 private extension JSONValue {

@@ -447,4 +447,59 @@ struct MCPLoopbackServerTests {
         #expect(authed.status == 200)
         #expect(received.withLockedValue({ $0 }) == #"{"event":"Stop"}"#)
     }
+
+    @Test("activity handler fires on tool calls and activeToolCallCount tracks in-flight execution")
+    func activityHandlerAndActiveToolCount() async throws {
+        let activityTicks = NIOLockedValueBox(0)
+        let observedActiveDuringTool = NIOLockedValueBox(0)
+        let serverBox = NIOLockedValueBox<MCPLoopbackServer?>(nil)
+
+        let slowTool = MCPRegisteredTool(
+            descriptor: MCPTool(name: "slow_op", description: "Sleeps briefly", inputSchema: .object(["type": "object"]))
+        ) { _ in
+            if let srv = serverBox.withLockedValue({ $0 }) {
+                observedActiveDuringTool.withLockedValue { $0 = srv.activeToolCallCount }
+            }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+            return MCPCallToolResult(content: [.text("slow-ok")])
+        }
+
+        let server = MCPLoopbackServer(
+            tools: [slowTool],
+            onActivity: {
+                activityTicks.withLockedValue { $0 += 1 }
+            }
+        )
+        serverBox.withLockedValue { $0 = server }
+        _ = try await server.start()
+        defer {
+            serverBox.withLockedValue { $0 = nil }
+            Task { await server.stop() }
+        }
+
+        #expect(server.activeToolCallCount == 0)
+        let url = try #require(server.url)
+        let req = try JSONRPCMessage.request(
+            id: .int(11),
+            method: "tools/call",
+            params: .object([
+                "name": "slow_op",
+                "arguments": .object([:]),
+            ])
+        ).encoded()
+        let resp = try await postJSON(url: url, body: req, authHeader: "Bearer \(server.bearerToken)")
+        #expect(resp.status == 200)
+        #expect(observedActiveDuringTool.withLockedValue({ $0 }) == 1)
+        #expect(server.activeToolCallCount == 0)
+        #expect(activityTicks.withLockedValue({ $0 }) >= 2)
+
+        // Replacing handler via setActivityHandler takes effect for subsequent calls.
+        let replacedTicks = NIOLockedValueBox(0)
+        server.setActivityHandler {
+            replacedTicks.withLockedValue { $0 += 1 }
+        }
+        let resp2 = try await postJSON(url: url, body: req, authHeader: "Bearer \(server.bearerToken)")
+        #expect(resp2.status == 200)
+        #expect(replacedTicks.withLockedValue({ $0 }) >= 2)
+    }
 }
