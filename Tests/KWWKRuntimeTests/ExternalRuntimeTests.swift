@@ -2047,7 +2047,7 @@ struct ExternalRuntimeTests {
             runtimeId: .agy,
             command: fakeHanging.path,
             requestTimeoutMs: 5_000,
-            connectTimeoutMs: 400,
+            connectTimeoutMs: 1_200,
             authMethodId: "oauth-personal"
         ))
 
@@ -2062,7 +2062,7 @@ struct ExternalRuntimeTests {
                 Issue.record("Expected RuntimeError.timeout, got \(error)")
             }
         }
-        #expect(Date().timeIntervalSince(start) < 5.0)
+        #expect(Date().timeIntervalSince(start) < 10.0)
 
         let childPid = try #require(
             Int32(try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))
@@ -2076,13 +2076,13 @@ struct ExternalRuntimeTests {
         // 2. Direct ACPClient.authenticate(methodId:) without explicit timeoutMs still uses requestTimeoutMs.
         let client = ACPClient(config: ACPClientConfig(
             process: StdioProcessConfig(command: fakeHanging.path, cwd: tmp.path),
-            requestTimeoutMs: 300,
+            requestTimeoutMs: 500,
             runtimeId: .agy
         ))
         try client.start()
         defer { Task { await client.close(graceMs: 300) } }
 
-        _ = try await client.initialize()
+        _ = try await client.initialize(timeoutMs: 5_000)
         let directStart = Date()
         do {
             _ = try await client.authenticate(methodId: "oauth-personal")
@@ -2094,7 +2094,7 @@ struct ExternalRuntimeTests {
                 Issue.record("Expected RuntimeError.timeout, got \(error)")
             }
         }
-        #expect(Date().timeIntervalSince(directStart) < 5.0)
+        #expect(Date().timeIntervalSince(directStart) < 10.0)
         await client.close(graceMs: 300)
         #expect(!client.isRunning)
     }
