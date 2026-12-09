@@ -846,16 +846,30 @@ public final class ACPRuntimeSession: RuntimeSession {
     }
 
     private static let stderrRedactionRules: [(regex: NSRegularExpression, template: String)] = [
-        // HTTP Bearer tokens (including OAuth access tokens and loopback MCP bearer tokens).
-        (#"(?i)\b(bearer\s+)[A-Za-z0-9._~+/-]+=*"#, "$1[redacted]"),
+        // HTTP Bearer tokens (including OAuth access tokens, loopback MCP bearer tokens, and URL-encoded tokens).
+        (#"(?i)\b(bearer\s+)[A-Za-z0-9._~+/%-]+=*"#, "$1[redacted]"),
+        // HTTP Basic authorization headers.
+        (#"(?i)\b(authorization\s*:\s*basic\s+)[A-Za-z0-9._~+/%-]+=*"#, "$1[redacted]"),
+        // Colon-separated API key HTTP headers (x-api-key, x-goog-api-key).
+        (#"(?i)\b((?:x-goog-api-key|x-api-key)\s*:\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,'"\],)};]+)"#, "$1[redacted]"),
+        // Escaped JSON credential fields (\"api_key\":\"...\", \"access_token\":\"...\", etc.).
+        (#"(?i)(\\"(?:authorization|x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|secret|password)\\"\s*:\s*\\")(?:\\\\\\"|\\\\|(?!\\")[^"\n])*(\\"|(?=["\n])|$)"#, "$1[redacted]$2"),
         // JSON credential fields ("authorization", "api_key", "access_token", "refresh_token", etc.).
-        (#"(?i)("(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)("|$)"#, "$1[redacted]$3"),
+        (#"(?i)("(?:authorization|x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|secret|password)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)("|$)"#, "$1[redacted]$3"),
         // Query parameters and environment variable assignments for keys/tokens.
         (#"(?i)((?:^|[?&;\s,(\[{])(?:[A-Za-z0-9_.-]*[_.-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|key|token)\s*=\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s&'"\],)};]+)"#, "$1[redacted]"),
         // Google OAuth access tokens (ya29.<token>).
         (#"(?<![A-Za-z0-9])ya29\.[A-Za-z0-9._-]+"#, "[redacted]"),
         // Google OAuth refresh tokens (1//<token>).
         (#"(?<![A-Za-z0-9._-])1//[A-Za-z0-9._-]+"#, "[redacted]"),
+        // Bare Google API keys (AIza...).
+        (#"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35,}"#, "[redacted]"),
+        // Bare sk- API keys (OpenAI, Anthropic, etc.).
+        (#"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}"#, "[redacted]"),
+        // Bare GitHub personal access tokens (ghp_..., github_pat_...).
+        (#"(?<![A-Za-z0-9_-])(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"#, "[redacted]"),
+        // Bare JWT tokens (eyJ<header>.<payload>.<signature>).
+        (#"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"#, "[redacted]"),
     ].compactMap { pattern, template in
         guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
         return (regex, template)

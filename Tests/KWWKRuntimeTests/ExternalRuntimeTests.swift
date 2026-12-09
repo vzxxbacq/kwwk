@@ -1256,21 +1256,48 @@ struct ExternalRuntimeTests {
         let sample = """
         ERR_DIAG: MODEL_CAPACITY_EXHAUSTED retry=3
         Authorization: Bearer tok_loopback_secret_alpha_12345
+        Authorization: Bearer tok_url%2Fencoded%2Bsecret%3D%3D
+        Authorization: Basic dXNlcjpzdXBlcl9zZWNyZXQ=
+        authorization: basic dXNlcjp1cmxfZW5jb2RlZCUzRA==
+        x-api-key: hdr_x_api_key_secret_90001
+        X-Goog-Api-Key: hdr_x_goog_key_secret_90002
         {"authorization":"Bearer json_auth_secret_67890","api_key":"sk_json_key_11111","access_token":"ya29.a0AfSecretAccessToken22222","refresh_token":"1//0gSecretRefreshToken33333"}
+        {"body":"{\\"api_key\\":\\"esc_api_key_11\\",\\"access_token\\":\\"esc_access_22\\",\\"refresh_token\\":\\"esc_refresh_33\\",\\"client_secret\\":\\"esc_client_44\\",\\"token\\":\\"esc_tok_55\\",\\"secret\\":\\"esc_sec_66\\",\\"password\\":\\"esc_pw_77\\"}"}
         GET https://example.test/v1?key=AIzaSyQueryKeySecret44444&token=query_tok_secret_55555&alt=json
         GEMINI_API_KEY=env_secret_66666 raw_oauth=ya29.StandaloneOAuth77777 raw_refresh=1//0gStandaloneRefresh88888
+        bare_google AIzaSyD1234567890abcdefghijklmnopqrstuv
+        bare_sk sk-proj-1234567890abcdefghijklmnop
+        bare_ghp ghp_1234567890abcdefghij1234567890
+        bare_pat github_pat_11ABCDEFG0123456789_abcdefg123
+        bare_jwt eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c
+        benign_slug=disk-something-very-long-identifier-1234567890 {"input_tokens": 42}
         """
-        let redacted = try #require(ACPRuntimeSession.formatStderrTail(sample, maxChars: 2_000))
+        let redacted = try #require(ACPRuntimeSession.formatStderrTail(sample, maxChars: 4_000))
         #expect(redacted.contains("MODEL_CAPACITY_EXHAUSTED retry=3"))
         #expect(redacted.contains("&alt=json"))
+        #expect(redacted.contains("disk-something-very-long-identifier-1234567890"))
+        #expect(redacted.contains("{\"input_tokens\": 42}"))
         for secret in [
             "tok_loopback_secret_alpha_12345",
+            "tok_url%2Fencoded%2Bsecret%3D%3D",
+            "encoded%2Bsecret",
+            "dXNlcjpzdXBlcl9zZWNyZXQ",
+            "dXNlcjp1cmxfZW5jb2RlZCUzRA",
+            "hdr_x_api_key_secret_90001",
+            "hdr_x_goog_key_secret_90002",
             "json_auth_secret_67890",
             "sk_json_key_11111",
             "ya29.a0AfSecretAccessToken22222",
             "a0AfSecretAccessToken22222",
             "1//0gSecretRefreshToken33333",
             "0gSecretRefreshToken33333",
+            "esc_api_key_11",
+            "esc_access_22",
+            "esc_refresh_33",
+            "esc_client_44",
+            "esc_tok_55",
+            "esc_sec_66",
+            "esc_pw_77",
             "AIzaSyQueryKeySecret44444",
             "query_tok_secret_55555",
             "env_secret_66666",
@@ -1278,15 +1305,25 @@ struct ExternalRuntimeTests {
             "StandaloneOAuth77777",
             "1//0gStandaloneRefresh88888",
             "0gStandaloneRefresh88888",
+            "AIzaSyD1234567890abcdefghijklmnopqrstuv",
+            "sk-proj-1234567890abcdefghijklmnop",
+            "ghp_1234567890abcdefghij1234567890",
+            "github_pat_11ABCDEFG0123456789_abcdefg123",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+            "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
         ] {
             #expect(!redacted.contains(secret), "Secret leaked into stderr tail: \(secret)")
         }
 
         // 2. Boundary cases: place each credential right across the 1000-char suffix cut
         // so truncating BEFORE redacting would slice off the prefix ("Bearer ", "ya29.",
-        // "\"access_token\":\"") and leak raw secret bytes.
+        // "\"access_token\":\"", "x-api-key: ", etc.) and leak raw secret bytes.
         let boundaryCases: [(label: String, secretPrefix: String, secretBody: String)] = [
             ("bearer", "Authorization: Bearer ", "BOUNDARY_BEARER_SECRET_XYZ987654321"),
+            ("url_encoded_bearer", "Authorization: Bearer ", "BOUNDARY_URL%2FBEARER%2BSECRET%3D%3D"),
+            ("basic_auth", "Authorization: Basic ", "Qk9VTkRBUllfQkFTSUNfU0VDUkVU"),
+            ("x_api_key", "x-api-key: ", "BOUNDARY_X_API_KEY_SECRET_123456"),
+            ("escaped_json", "{\\\"api_key\\\":\\\"", "BOUNDARY_ESCAPED_JSON_SECRET_789\\\"}"),
             ("ya29", "ya29.", "BOUNDARY_YA29_SECRET_ABC123456789"),
             ("json_access_token", "{\"access_token\":\"", "BOUNDARY_JSON_ACCESS_SECRET_LMN456789\"}"),
             ("refresh_token", "1//", "BOUNDARY_REFRESH_SECRET_QRS654321"),
@@ -1302,7 +1339,9 @@ struct ExternalRuntimeTests {
             let formatted = try #require(ACPRuntimeSession.formatStderrTail(raw, maxChars: maxChars))
             #expect(formatted.hasPrefix("…"), "\(item.label): expected truncation ellipsis")
             #expect(formatted.count <= maxChars + 1, "\(item.label): exceeded maxChars + ellipsis")
-            let rawSecretCore = item.secretBody.replacingOccurrences(of: "\"}", with: "")
+            let rawSecretCore = item.secretBody
+                .replacingOccurrences(of: "\\\"}", with: "")
+                .replacingOccurrences(of: "\"}", with: "")
             #expect(!formatted.contains(rawSecretCore), "\(item.label): secret leaked across truncation boundary!")
             #expect(formatted.contains("[redacted]"), "\(item.label): expected redaction marker")
         }
@@ -1669,7 +1708,7 @@ struct ExternalRuntimeTests {
         #expect(fullText.contains("MCP_HEARTBEAT:slow-mcp-done"))
     }
 
-    @Test("AgyDriver passes --dangerously-skip-permissions by default and supports opting out plus --log-file")
+    @Test("AgyDriver omits --dangerously-skip-permissions by default and supports opting in plus --log-file")
     func agyDriverLaunchFlags() async throws {
         guard let python = Self.pythonPath else { return }
         let fm = FileManager.default
@@ -1704,48 +1743,69 @@ struct ExternalRuntimeTests {
         """
         let fakeAgy = try writeExecutableScript(fakeAgyScript, name: "fake-agy-flags", in: tmp)
 
-        // 1. Default config passes --dangerously-skip-permissions and omits --log-file.
-        let defaultDriver = AgyDriver(config: AgyDriverConfig(
+        // 1. Default AgyDriverConfig() conservatively defaults dangerouslySkipPermissions to false
+        // and omits both --dangerously-skip-permissions and --log-file.
+        #expect(AgyDriverConfig().dangerouslySkipPermissions == false)
+        let defaultConfig = AgyDriverConfig(
             binary: fakeAgy.path,
             wireStopHook: false,
             materializeSkills: false
-        ))
+        )
+        #expect(defaultConfig.dangerouslySkipPermissions == false)
+        let defaultDriver = AgyDriver(config: defaultConfig)
         let defaultSession = try await defaultDriver.openSession(RuntimeSessionConfig(
             cwd: tmp.path,
             model: "gemini-4-neon-high"
         ))
         let defaultArgs = try JSONDecoder().decode([String].self, from: try Data(contentsOf: argsDump))
         #expect(defaultArgs.first == "acp")
-        #expect(defaultArgs.contains("--dangerously-skip-permissions"))
+        #expect(!defaultArgs.contains("--dangerously-skip-permissions"))
         #expect(!defaultArgs.contains("--log-file"))
         await defaultSession.close()
 
-        // 2. Explicit dangerouslySkipPermissions: false + logFilePath passes --log-file and omits --dangerously-skip-permissions.
+        // 2. Explicit dangerouslySkipPermissions: true + logFilePath passes both flags.
         let customLog = tmp.appendingPathComponent("agy-acp.log").path
-        let customDriver = AgyDriver(config: AgyDriverConfig(
+        let optInConfig = AgyDriverConfig(
             binary: fakeAgy.path,
             wireStopHook: false,
             materializeSkills: false,
-            dangerouslySkipPermissions: false,
+            dangerouslySkipPermissions: true,
             logFilePath: customLog
-        ))
-        let customSession = try await customDriver.openSession(RuntimeSessionConfig(
+        )
+        #expect(optInConfig.dangerouslySkipPermissions == true)
+        let optInSession = try await AgyDriver(config: optInConfig).openSession(RuntimeSessionConfig(
             cwd: tmp.path,
             model: "gemini-4-neon-high"
         ))
-        let customArgs = try JSONDecoder().decode([String].self, from: try Data(contentsOf: argsDump))
-        #expect(customArgs.first == "acp")
-        #expect(!customArgs.contains("--dangerously-skip-permissions"))
-        let logIdx = try #require(customArgs.firstIndex(of: "--log-file"))
-        #expect(customArgs.indices.contains(logIdx + 1))
-        #expect(customArgs[logIdx + 1] == customLog)
-        await customSession.close()
+        let optInArgs = try JSONDecoder().decode([String].self, from: try Data(contentsOf: argsDump))
+        #expect(optInArgs.first == "acp")
+        #expect(optInArgs.contains("--dangerously-skip-permissions"))
+        let logIdx = try #require(optInArgs.firstIndex(of: "--log-file"))
+        #expect(optInArgs.indices.contains(logIdx + 1))
+        #expect(optInArgs[logIdx + 1] == customLog)
+        await optInSession.close()
 
-        // 3. Explicit permissionHandler defaults dangerouslySkipPermissions to false, while
-        // explicit permissionHandler + dangerouslySkipPermissions: true opts back in.
+        // 3. Explicit dangerouslySkipPermissions: false omits --dangerously-skip-permissions.
+        let optOutConfig = AgyDriverConfig(
+            binary: fakeAgy.path,
+            wireStopHook: false,
+            materializeSkills: false,
+            dangerouslySkipPermissions: false
+        )
+        #expect(optOutConfig.dangerouslySkipPermissions == false)
+        let optOutSession = try await AgyDriver(config: optOutConfig).openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high"
+        ))
+        let optOutArgs = try JSONDecoder().decode([String].self, from: try Data(contentsOf: argsDump))
+        #expect(!optOutArgs.contains("--dangerously-skip-permissions"))
+        await optOutSession.close()
+
+        // 4. Explicit permissionHandler also defaults dangerouslySkipPermissions to false, while
+        // explicit permissionHandler + dangerouslySkipPermissions: true opts in.
         let handler: @Sendable (ACPRequestPermissionParams) async -> ACPPermissionOutcome = { _ in .cancelled }
         let noHandlerConfig = AgyDriverConfig(binary: fakeAgy.path)
-        #expect(noHandlerConfig.dangerouslySkipPermissions == true)
+        #expect(noHandlerConfig.dangerouslySkipPermissions == false)
 
         let withHandlerConfig = AgyDriverConfig(
             binary: fakeAgy.path,
@@ -1778,7 +1838,7 @@ struct ExternalRuntimeTests {
         #expect(withOverrideArgs.contains("--dangerously-skip-permissions"))
         await withOverrideSession.close()
 
-        // 4. `--log-file=<path>` in driverConfig.extraArgs or sessionConfig.extraArgs is NOT duplicated.
+        // 5. `--log-file=<path>` in driverConfig.extraArgs or sessionConfig.extraArgs is NOT duplicated.
         let equalsLogArg = "--log-file=\(tmp.appendingPathComponent("override.log").path)"
         let equalsDriver = AgyDriver(config: AgyDriverConfig(
             binary: fakeAgy.path,

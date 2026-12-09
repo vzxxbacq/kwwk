@@ -41,8 +41,9 @@ public struct AgyDriverConfig: Sendable {
     public var stopHookGraceSeconds: TimeInterval
     /// Pass `--dangerously-skip-permissions` to `agy acp` so headless ACP turns
     /// auto-approve tool permissions without secondary review-guardian calls.
-    /// Defaults to `true` when `permissionHandler == nil`, and `false` when an
-    /// explicit `permissionHandler` is supplied (unless explicitly overridden).
+    /// Defaults to `false` as a conservative library default for non-sandbox
+    /// hosts; sandboxed callers (such as `AirBuildEnvironment`) should
+    /// explicitly pass `dangerouslySkipPermissions: true`.
     public var dangerouslySkipPermissions: Bool
     /// Optional `--log-file <path>` passed to `agy acp` for CLI diagnostics.
     public var logFilePath: String?
@@ -75,7 +76,7 @@ public struct AgyDriverConfig: Sendable {
         self.skillsBudgetBytes = skillsBudgetBytes
         self.permissionHandler = permissionHandler
         self.stopHookGraceSeconds = max(0, stopHookGraceSeconds)
-        self.dangerouslySkipPermissions = dangerouslySkipPermissions ?? (permissionHandler == nil)
+        self.dangerouslySkipPermissions = dangerouslySkipPermissions ?? false
         self.logFilePath = logFilePath
     }
 }
