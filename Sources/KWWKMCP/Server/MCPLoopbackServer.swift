@@ -146,6 +146,8 @@ public final class MCPLoopbackServer: Sendable {
         var auxiliaryRoutes: [String: MCPLoopbackRouteHandler] = [:]
         var activeSessions: Set<String> = []
         var interceptor: MCPToolCallInterceptor?
+        var onActivity: (@Sendable () -> Void)?
+        var activeToolCalls: Int = 0
     }
 
     public init(
@@ -155,7 +157,8 @@ public final class MCPLoopbackServer: Sendable {
         budgetConfig: MCPToolBudgetConfig? = MCPToolBudgetConfig(),
         executionGuard: MCPToolExecutionGuard = MCPToolExecutionGuard(),
         interceptor: MCPToolCallInterceptor? = nil,
-        tools: [MCPRegisteredTool] = []
+        tools: [MCPRegisteredTool] = [],
+        onActivity: (@Sendable () -> Void)? = nil
     ) {
         self.requestedPort = port
         self.serverInfo = serverInfo
@@ -165,6 +168,7 @@ public final class MCPLoopbackServer: Sendable {
         self.group = MultiThreadedEventLoopGroup(numberOfThreads: 1)
         var initialState = State()
         initialState.interceptor = interceptor
+        initialState.onActivity = onActivity
         self.state = NIOLockedValueBox(initialState)
         if !tools.isEmpty {
             setTools(tools)
@@ -209,6 +213,12 @@ public final class MCPLoopbackServer: Sendable {
     /// Current budget fit snapshot (exposed vs overflow tools and byte totals).
     public var currentFitResult: MCPToolBudgetFitResult {
         state.withLockedValue { $0.fitResult }
+    }
+
+    /// Number of host tool invocations currently executing (or waiting in a
+    /// serial execution lane) on this loopback server.
+    public var activeToolCallCount: Int {
+        state.withLockedValue { $0.activeToolCalls }
     }
 
     // MARK: - Lifecycle
@@ -371,6 +381,18 @@ public final class MCPLoopbackServer: Sendable {
     /// through `host_tool`).
     public func setInterceptor(_ interceptor: MCPToolCallInterceptor?) {
         state.withLockedValue { $0.interceptor = interceptor }
+    }
+
+    /// Install or clear an activity callback invoked whenever a host MCP tool
+    /// invocation starts or completes (e.g. to refresh an external driver's
+    /// inactivity watchdog).
+    public func setActivityHandler(_ handler: (@Sendable () -> Void)?) {
+        state.withLockedValue { $0.onActivity = handler }
+    }
+
+    private func notifyActivity() {
+        let handler = state.withLockedValue { $0.onActivity }
+        handler?()
     }
 
     // MARK: - Auth & security helpers
@@ -593,6 +615,7 @@ public final class MCPLoopbackServer: Sendable {
     }
 
     private func executeToolCall(id: JSONRPCID, name: String, arguments: JSONValue) async -> JSONRPCMessage {
+        notifyActivity()
         let snapshot = state.withLockedValue { state in
             (toolsByName: state.toolsByName, fitResult: state.fitResult)
         }
@@ -680,6 +703,12 @@ public final class MCPLoopbackServer: Sendable {
         tool: MCPRegisteredTool,
         arguments: JSONValue
     ) async -> JSONRPCMessage {
+        state.withLockedValue { $0.activeToolCalls += 1 }
+        notifyActivity()
+        defer {
+            state.withLockedValue { $0.activeToolCalls = max(0, $0.activeToolCalls - 1) }
+            notifyActivity()
+        }
         do {
             // Acquire the execution lane FIRST, then read and invoke the
             // interceptor inside the lane so queued serial waiters observe any

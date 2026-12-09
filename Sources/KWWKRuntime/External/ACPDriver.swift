@@ -91,7 +91,7 @@ public struct ACPDriverConfig: Sendable {
         if let raw = environment["ACP_STALL_MS"], let parsed = Int(raw), parsed > 0 {
             return parsed
         }
-        return 120_000
+        return 300_000
     }
 }
 
@@ -175,13 +175,16 @@ public final class ACPRuntimeSession: RuntimeSession {
         var updatesTask: Task<Void, Never>?
         var acpSessionId: String
         var currentModel: String
+        var hasConnected = false
         var closed = false
         var activeLoop = false
         var promptInFlight = false
         var turnSequence: UInt64 = 0
         var inFlightTurnId: UInt64?
         var cancelledTurnId: UInt64?
-        var pendingToolCalls = 0
+        var activeToolCallIDs: Set<String> = []
+        var completedToolCallIDs: Set<String> = []
+        var turnHadToolCalls = false
         var stopHookEnabled = false
         var stopHookIdle: Bool?
         var stopHookSignal: StopHookSignal = .idle
@@ -190,6 +193,7 @@ public final class ACPRuntimeSession: RuntimeSession {
         var accumulatedAssistantText = ""
         var extraEnv: [String: String] = [:]
         var pendingContextHandoff: String?
+        var lastStderrTail: String?
     }
 
     public init(
@@ -232,6 +236,10 @@ public final class ACPRuntimeSession: RuntimeSession {
             stopHookIdle: stopHookEnabled ? true : nil,
             pendingContextHandoff: resumeSessionId == nil ? sessionConfig.initialContextHandoff : nil
         ))
+
+        server.setActivityHandler { [weak self] in
+            self?.recordMCPToolActivity()
+        }
     }
 
     deinit {
@@ -259,6 +267,11 @@ public final class ACPRuntimeSession: RuntimeSession {
         get async { state.withLockedValue { $0.currentModel } }
     }
 
+    /// Last trimmed stderr tail captured from the ACP child process on stall or exit.
+    public var lastStderrTail: String? {
+        state.withLockedValue { $0.lastStderrTail }
+    }
+
     /// Record an external Stop-hook notification (used by `AgyDriver`).
     public func markStopHookIdle(_ isIdle: Bool) {
         state.withLockedValue { state in
@@ -278,6 +291,10 @@ public final class ACPRuntimeSession: RuntimeSession {
                 state.withLockedValue { $0.extraEnv = env }
             }
             try await spawnAndOpenACP(preferResume: resumeExisting)
+            try state.withLockedValue { state in
+                if state.closed { throw RuntimeError.sessionClosed }
+                state.hasConnected = true
+            }
         } catch {
             await loopbackServer.stop()
             if let onCleanup {
@@ -477,16 +494,21 @@ public final class ACPRuntimeSession: RuntimeSession {
     }
 
     public func setModel(_ model: String) async throws {
-        let (closed, client, sessionId) = state.withLockedValue { ($0.closed, $0.client, $0.acpSessionId) }
+        let (closed, hasConnected, client, sessionId) = state.withLockedValue {
+            ($0.closed, $0.hasConnected, $0.client, $0.acpSessionId)
+        }
         guard !closed else { throw RuntimeError.sessionClosed }
-        guard let client else { throw RuntimeError.notConnected }
-        _ = try await client.setModel(sessionId: sessionId, modelId: model)
+        guard hasConnected else { throw RuntimeError.notConnected }
+        if let client, client.isRunning {
+            _ = try await client.setModel(sessionId: sessionId, modelId: model)
+        }
         state.withLockedValue { $0.currentModel = model }
     }
 
     public func abort() async {
         let (client, sessionId) = state.withLockedValue { state -> (ACPClient?, String) in
-            state.pendingToolCalls = 0
+            state.activeToolCallIDs.removeAll()
+            state.completedToolCallIDs.removeAll()
             if state.stopHookEnabled {
                 state.stopHookIdle = true
                 state.stopHookSignal = .idle
@@ -506,7 +528,8 @@ public final class ACPRuntimeSession: RuntimeSession {
             state.promptInFlight = false
             state.inFlightTurnId = nil
             state.cancelledTurnId = nil
-            state.pendingToolCalls = 0
+            state.activeToolCallIDs.removeAll()
+            state.completedToolCallIDs.removeAll()
             if state.stopHookEnabled {
                 state.stopHookIdle = true
                 state.stopHookSignal = .idle
@@ -531,6 +554,7 @@ public final class ACPRuntimeSession: RuntimeSession {
     public func idleCheck() async -> RuntimeIdleState {
         let graceSeconds = stopHookGraceSeconds
         return state.withLockedValue { state in
+            let activeToolCount = state.activeToolCallIDs.count
             let hookAllowsIdle: Bool
             if !state.stopHookEnabled {
                 hookAllowsIdle = true
@@ -543,7 +567,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                 case .none:
                     if !state.activeLoop
                         && !state.promptInFlight
-                        && state.pendingToolCalls == 0
+                        && activeToolCount == 0
                         && state.takeoverQueue.isEmpty,
                        let endedAt = state.lastTurnEndedAt,
                        Date().timeIntervalSince(endedAt) >= graceSeconds
@@ -558,13 +582,13 @@ public final class ACPRuntimeSession: RuntimeSession {
             }
             let isIdle = !state.activeLoop
                 && !state.promptInFlight
-                && state.pendingToolCalls == 0
+                && activeToolCount == 0
                 && state.takeoverQueue.isEmpty
                 && hookAllowsIdle
             return RuntimeIdleState(
                 isIdle: isIdle,
                 isStreaming: state.promptInFlight || state.activeLoop,
-                pendingToolCalls: state.pendingToolCalls,
+                pendingToolCalls: activeToolCount,
                 stopHookIdle: state.stopHookEnabled ? state.stopHookIdle : nil,
                 detail: (!hookAllowsIdle ? "awaiting_stop_hook" : nil)
             )
@@ -600,7 +624,8 @@ public final class ACPRuntimeSession: RuntimeSession {
                 state.activeLoop = false
                 state.promptInFlight = false
                 state.inFlightTurnId = nil
-                state.pendingToolCalls = 0
+                state.activeToolCallIDs.removeAll()
+                state.completedToolCallIDs.removeAll()
                 if state.stopHookEnabled {
                     state.stopHookIdle = true
                     state.stopHookSignal = .idle
@@ -622,15 +647,47 @@ public final class ACPRuntimeSession: RuntimeSession {
                 await onTurnStart()
             }
 
-            guard let client = state.withLockedValue({ $0.client }) else {
-                throw RuntimeError.notConnected
+            let existingClient: ACPClient? = try state.withLockedValue { state in
+                if state.closed { throw RuntimeError.sessionClosed }
+                if !state.hasConnected { throw RuntimeError.notConnected }
+                return state.client
             }
+            let client: ACPClient
+            if let existingClient, existingClient.isRunning {
+                client = existingClient
+            } else {
+                if let deadClient = existingClient {
+                    let oldUpdates = state.withLockedValue { state -> Task<Void, Never>? in
+                        let t = state.updatesTask
+                        state.updatesTask = nil
+                        if state.client === deadClient {
+                            state.client = nil
+                        }
+                        state.activeToolCallIDs.removeAll()
+                        state.completedToolCallIDs.removeAll()
+                        return t
+                    }
+                    oldUpdates?.cancel()
+                    await deadClient.close(graceMs: 300)
+                }
+                try await spawnAndOpenACP(preferResume: true)
+                client = try state.withLockedValue { state in
+                    if state.closed { throw RuntimeError.sessionClosed }
+                    guard let respawned = state.client else {
+                        throw RuntimeError.notConnected
+                    }
+                    return respawned
+                }
+            }
+
             let (sessionId, turnId): (String, UInt64) = state.withLockedValue { state in
                 state.turnSequence &+= 1
                 let tid = state.turnSequence
                 state.inFlightTurnId = tid
                 state.promptInFlight = true
-                state.pendingToolCalls = 0
+                state.activeToolCallIDs.removeAll()
+                state.completedToolCallIDs.removeAll()
+                state.turnHadToolCalls = false
                 state.accumulatedAssistantText = ""
                 if state.stopHookEnabled {
                     state.stopHookIdle = false
@@ -651,8 +708,9 @@ public final class ACPRuntimeSession: RuntimeSession {
                     if Task.isCancelled { break }
                     guard let self else { break }
                     if turnGate.withLockedValue({ $0.completed }) { break }
-                    let activeTools = self.state.withLockedValue { $0.pendingToolCalls }
-                    if activeTools > 0 {
+                    let hasActiveACP = self.state.withLockedValue { !$0.activeToolCallIDs.isEmpty }
+                    let hasActiveMCP = self.loopbackServer.activeToolCallCount > 0
+                    if hasActiveACP || hasActiveMCP {
                         client.touchActivity()
                         continue
                     }
@@ -679,7 +737,8 @@ public final class ACPRuntimeSession: RuntimeSession {
                     if state.inFlightTurnId == turnId {
                         state.inFlightTurnId = nil
                     }
-                    state.pendingToolCalls = 0
+                    state.activeToolCallIDs.removeAll()
+                    state.completedToolCallIDs.removeAll()
                     state.lastTurnEndedAt = Date()
                 }
             }
@@ -729,27 +788,44 @@ public final class ACPRuntimeSession: RuntimeSession {
                     gate.completed = true
                     return gate.stalled
                 }
-                watchdog.cancel()
 
                 if wasStalled {
-                    if recoveriesRemaining > 0 && !state.withLockedValue({ $0.closed }) {
-                        recoveriesRemaining -= 1
-                        await eventHub.emit(.error("ACP stream stalled after \(stallTimeoutMs)ms; reopening session"))
-                        let oldUpdates = state.withLockedValue { state -> Task<Void, Never>? in
-                            let t = state.updatesTask
-                            state.updatesTask = nil
+                    // Let the watchdog's `client.close(graceMs: 300)` finish tearing
+                    // down the child cleanly before reading `stderrTail` or respawning.
+                    await watchdog.value
+                    let stderrTail = Self.formatStderrTail(client.stderrTail)
+                    let (hadToolCalls, isClosed, oldUpdates) = state.withLockedValue { state -> (Bool, Bool, Task<Void, Never>?) in
+                        let hadTools = state.turnHadToolCalls
+                        let closed = state.closed
+                        let t = state.updatesTask
+                        state.updatesTask = nil
+                        if state.client === client {
                             state.client = nil
-                            state.pendingToolCalls = 0
-                            return t
                         }
-                        oldUpdates?.cancel()
+                        state.activeToolCallIDs.removeAll()
+                        state.completedToolCallIDs.removeAll()
+                        state.lastStderrTail = stderrTail
+                        return (hadTools, closed, t)
+                    }
+                    oldUpdates?.cancel()
+
+                    let stderrDetail = stderrTail.map { " (stderr: \($0))" } ?? ""
+                    if !hadToolCalls && recoveriesRemaining > 0 && !isClosed {
+                        recoveriesRemaining -= 1
+                        await eventHub.emit(.error("ACP stream stalled after \(stallTimeoutMs)ms; reopening session\(stderrDetail)"))
                         try await spawnAndOpenACP(preferResume: true)
                         continue
                     }
-                    await eventHub.emit(.error("ACP stream stalled after \(stallTimeoutMs)ms"))
+                    if hadToolCalls {
+                        await eventHub.emit(.error("ACP stream stalled after \(stallTimeoutMs)ms after tool execution; skipping automatic replay\(stderrDetail)"))
+                    } else {
+                        await eventHub.emit(.error("ACP stream stalled after \(stallTimeoutMs)ms\(stderrDetail)"))
+                    }
                     await eventHub.drainEvents()
                     throw RuntimeError.stalled(timeoutMs: stallTimeoutMs)
                 }
+
+                watchdog.cancel()
 
                 // If steering triggered `session/cancel` for this turn and the agent
                 // returned a cancel error, treat it as a clean abort so `executePromptLoop`
@@ -769,11 +845,90 @@ public final class ACPRuntimeSession: RuntimeSession {
                     return
                 }
 
+                if !client.isRunning {
+                    let stderrTail = Self.formatStderrTail(client.stderrTail)
+                    let oldUpdates = state.withLockedValue { state -> Task<Void, Never>? in
+                        let t = state.updatesTask
+                        state.updatesTask = nil
+                        if state.client === client {
+                            state.client = nil
+                        }
+                        if let stderrTail {
+                            state.lastStderrTail = stderrTail
+                        }
+                        return t
+                    }
+                    oldUpdates?.cancel()
+                }
+
                 await eventHub.emit(.error(error.localizedDescription))
                 await eventHub.drainEvents()
                 throw error
             }
         }
+    }
+
+    private func recordMCPToolActivity() {
+        let hasActiveMCPTool = loopbackServer.activeToolCallCount > 0
+        let client = state.withLockedValue { state -> ACPClient? in
+            if state.promptInFlight && hasActiveMCPTool {
+                state.turnHadToolCalls = true
+            }
+            return state.client
+        }
+        client?.touchActivity()
+    }
+
+    private static let stderrRedactionRules: [(regex: NSRegularExpression, template: String)] = [
+        // HTTP Bearer tokens (including OAuth access tokens, loopback MCP bearer tokens, and URL-encoded tokens).
+        (#"(?i)\b(bearer\s+)[A-Za-z0-9._~+/%-]+=*"#, "$1[redacted]"),
+        // HTTP Basic authorization headers.
+        (#"(?i)\b(authorization\s*:\s*basic\s+)[A-Za-z0-9._~+/%-]+=*"#, "$1[redacted]"),
+        // Colon-separated API key HTTP headers (x-api-key, x-goog-api-key).
+        (#"(?i)\b((?:x-goog-api-key|x-api-key)\s*:\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,'"\],)};]+)"#, "$1[redacted]"),
+        // Escaped JSON credential fields (\"api_key\":\"...\", \"access_token\":\"...\", etc.).
+        (#"(?i)(\\"(?:authorization|x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|secret|password)\\"\s*:\s*\\")(?:\\\\\\"|\\\\|(?!\\")[^"\n])*(\\"|(?=["\n])|$)"#, "$1[redacted]$2"),
+        // JSON credential fields ("authorization", "api_key", "access_token", "refresh_token", etc.).
+        (#"(?i)("(?:authorization|x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|secret|password)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)("|$)"#, "$1[redacted]$3"),
+        // Query parameters and environment variable assignments for keys/tokens.
+        (#"(?i)((?:^|[?&;\s,(\[{])(?:[A-Za-z0-9_.-]*[_.-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|key|token)\s*=\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s&'"\],)};]+)"#, "$1[redacted]"),
+        // Google OAuth access tokens (ya29.<token>).
+        (#"(?<![A-Za-z0-9])ya29\.[A-Za-z0-9._-]+"#, "[redacted]"),
+        // Google OAuth refresh tokens (1//<token>).
+        (#"(?<![A-Za-z0-9._-])1//[A-Za-z0-9._-]+"#, "[redacted]"),
+        // Bare Google API keys (AIza...).
+        (#"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35,}"#, "[redacted]"),
+        // Bare sk- API keys (OpenAI, Anthropic, etc.).
+        (#"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}"#, "[redacted]"),
+        // Bare GitHub personal access tokens (ghp_..., github_pat_...).
+        (#"(?<![A-Za-z0-9_-])(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"#, "[redacted]"),
+        // Bare JWT tokens (eyJ<header>.<payload>.<signature>).
+        (#"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"#, "[redacted]"),
+    ].compactMap { pattern, template in
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        return (regex, template)
+    }
+
+    /// Redact common credential patterns from a raw stderr diagnostic string and
+    /// return its bounded trailing suffix. Redaction runs BEFORE truncation so
+    /// slicing at `maxChars` can never strip a secret's prefix and expose raw
+    /// token bytes.
+    public static func formatStderrTail(_ raw: String, maxChars: Int = 1_000) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let redacted = Self.stderrRedactionRules.reduce(trimmed) { current, rule in
+            let range = NSRange(current.startIndex..<current.endIndex, in: current)
+            return rule.regex.stringByReplacingMatches(
+                in: current,
+                range: range,
+                withTemplate: rule.template
+            )
+        }
+        guard maxChars > 0 else { return "…" }
+        if redacted.count <= maxChars {
+            return redacted
+        }
+        return "…" + String(redacted.suffix(maxChars))
     }
 
     private func handleACPUpdate(_ update: ACPSessionUpdate) {
@@ -786,11 +941,25 @@ public final class ACPRuntimeSession: RuntimeSession {
             eventHub.enqueue(.thinkingDelta(delta))
 
         case .toolCallStart(let id, let name, let args):
-            state.withLockedValue { $0.pendingToolCalls += 1 }
+            state.withLockedValue { state in
+                state.turnHadToolCalls = true
+                if !id.isEmpty,
+                   !id.hasPrefix(ACPClient.syntheticToolCallIDPrefix),
+                   !state.completedToolCallIDs.contains(id) {
+                    state.activeToolCallIDs.insert(id)
+                }
+            }
             eventHub.enqueue(.toolCallStart(id: id, name: name, arguments: args))
 
         case .toolCallEnd(let id, let name, let output, let images, let isError):
-            state.withLockedValue { $0.pendingToolCalls = max(0, $0.pendingToolCalls - 1) }
+            state.withLockedValue { state in
+                state.turnHadToolCalls = true
+                if !id.isEmpty,
+                   !id.hasPrefix(ACPClient.syntheticToolCallIDPrefix) {
+                    state.activeToolCallIDs.remove(id)
+                    state.completedToolCallIDs.insert(id)
+                }
+            }
             var blocks: [ToolResultBlock] = []
             if !output.isEmpty {
                 blocks.append(.text(TextContent(text: output)))
