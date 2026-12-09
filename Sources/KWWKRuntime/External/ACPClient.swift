@@ -162,15 +162,19 @@ public struct ACPClientConfig: Sendable {
     public var process: StdioProcessConfig
     public var requestTimeoutMs: Int
     public var permissionHandler: (@Sendable (ACPRequestPermissionParams) async -> ACPPermissionOutcome)?
+    /// Optional runtime identifier used to label authentication failures cleanly.
+    public var runtimeId: RuntimeIdentifier?
 
     public init(
         process: StdioProcessConfig,
         requestTimeoutMs: Int = 30_000,
-        permissionHandler: (@Sendable (ACPRequestPermissionParams) async -> ACPPermissionOutcome)? = nil
+        permissionHandler: (@Sendable (ACPRequestPermissionParams) async -> ACPPermissionOutcome)? = nil,
+        runtimeId: RuntimeIdentifier? = nil
     ) {
         self.process = process
-        self.requestTimeoutMs = max(500, requestTimeoutMs)
+        self.requestTimeoutMs = max(100, requestTimeoutMs)
         self.permissionHandler = permissionHandler
+        self.runtimeId = runtimeId
     }
 }
 
@@ -188,6 +192,7 @@ public final class ACPClient: Sendable {
     private let state = NIOLockedValueBox(State())
 
     private struct PendingRequest {
+        var method: String
         var continuation: CheckedContinuation<JSONValue, Error>
         var timeoutTask: Task<Void, Never>?
     }
@@ -278,13 +283,21 @@ public final class ACPClient: Sendable {
 
     // MARK: - ACP RPCs
 
+    private func resolveBoundedTimeout(_ timeoutMs: Int?) -> Int {
+        if let timeoutMs, timeoutMs > 0 {
+            return timeoutMs
+        }
+        return config.requestTimeoutMs
+    }
+
     @discardableResult
     public func initialize(
         clientName: String = "kwwk",
         clientVersion: String = "1.0.0",
         protocolVersion: Int = 1,
         capabilities: JSONValue = .object([:]),
-        meta: JSONValue? = nil
+        meta: JSONValue? = nil,
+        timeoutMs: Int? = nil
     ) async throws -> JSONValue {
         var params: [String: JSONValue] = [
             "protocolVersion": .int(protocolVersion),
@@ -295,7 +308,11 @@ public final class ACPClient: Sendable {
             "clientCapabilities": capabilities,
         ]
         if let meta { params["_meta"] = meta }
-        return try await request(method: "initialize", params: .object(params), timeoutMs: config.requestTimeoutMs)
+        return try await request(
+            method: "initialize",
+            params: .object(params),
+            timeoutMs: resolveBoundedTimeout(timeoutMs)
+        )
     }
 
     /// Parse capabilities, version, and advertised authentication methods from an
@@ -354,20 +371,29 @@ public final class ACPClient: Sendable {
     ) async throws -> JSONValue {
         var params = extraParams
         params["methodId"] = .string(methodId)
-        return try await request(method: "authenticate", params: .object(params), timeoutMs: timeoutMs)
+        return try await request(
+            method: "authenticate",
+            params: .object(params),
+            timeoutMs: resolveBoundedTimeout(timeoutMs)
+        )
     }
 
     public func newSession(
         cwd: String,
         mcpServers: [ACPMCPServerConfig] = [],
-        meta: JSONValue? = nil
+        meta: JSONValue? = nil,
+        timeoutMs: Int? = nil
     ) async throws -> ACPSessionInfo {
         var params: [String: JSONValue] = [
             "cwd": .string(cwd),
             "mcpServers": .array(mcpServers.map(\.json)),
         ]
         if let meta { params["_meta"] = meta }
-        let result = try await request(method: "session/new", params: .object(params), timeoutMs: config.requestTimeoutMs)
+        let result = try await request(
+            method: "session/new",
+            params: .object(params),
+            timeoutMs: resolveBoundedTimeout(timeoutMs)
+        )
         return try parseSessionInfo(result)
     }
 
@@ -375,7 +401,8 @@ public final class ACPClient: Sendable {
         sessionId: String,
         cwd: String,
         mcpServers: [ACPMCPServerConfig] = [],
-        meta: JSONValue? = nil
+        meta: JSONValue? = nil,
+        timeoutMs: Int? = nil
     ) async throws -> ACPSessionInfo {
         var params: [String: JSONValue] = [
             "sessionId": .string(sessionId),
@@ -383,7 +410,11 @@ public final class ACPClient: Sendable {
             "mcpServers": .array(mcpServers.map(\.json)),
         ]
         if let meta { params["_meta"] = meta }
-        let result = try await request(method: "session/load", params: .object(params), timeoutMs: config.requestTimeoutMs)
+        let result = try await request(
+            method: "session/load",
+            params: .object(params),
+            timeoutMs: resolveBoundedTimeout(timeoutMs)
+        )
         return parseSessionInfoOrFallback(result, fallbackSessionId: sessionId)
     }
 
@@ -391,7 +422,8 @@ public final class ACPClient: Sendable {
         sessionId: String,
         cwd: String,
         mcpServers: [ACPMCPServerConfig] = [],
-        meta: JSONValue? = nil
+        meta: JSONValue? = nil,
+        timeoutMs: Int? = nil
     ) async throws -> ACPSessionInfo {
         var params: [String: JSONValue] = [
             "sessionId": .string(sessionId),
@@ -399,19 +431,23 @@ public final class ACPClient: Sendable {
             "mcpServers": .array(mcpServers.map(\.json)),
         ]
         if let meta { params["_meta"] = meta }
-        let result = try await request(method: "session/resume", params: .object(params), timeoutMs: config.requestTimeoutMs)
+        let result = try await request(
+            method: "session/resume",
+            params: .object(params),
+            timeoutMs: resolveBoundedTimeout(timeoutMs)
+        )
         return parseSessionInfoOrFallback(result, fallbackSessionId: sessionId)
     }
 
     @discardableResult
-    public func setModel(sessionId: String, modelId: String) async throws -> JSONValue {
+    public func setModel(sessionId: String, modelId: String, timeoutMs: Int? = nil) async throws -> JSONValue {
         try await request(
             method: "session/set_model",
             params: .object([
                 "sessionId": .string(sessionId),
                 "modelId": .string(modelId),
             ]),
-            timeoutMs: config.requestTimeoutMs
+            timeoutMs: resolveBoundedTimeout(timeoutMs)
         )
     }
 
@@ -471,7 +507,7 @@ public final class ACPClient: Sendable {
                 let outcome: InsertOutcome = state.withLockedValue { state in
                     if state.closed { return .closed }
                     if Task.isCancelled { return .cancelled }
-                    state.pending[id] = PendingRequest(continuation: continuation, timeoutTask: nil)
+                    state.pending[id] = PendingRequest(method: method, continuation: continuation, timeoutTask: nil)
                     return .inserted
                 }
                 switch outcome {
@@ -548,7 +584,7 @@ public final class ACPClient: Sendable {
                 if let id, let entry = state.withLockedValue({ $0.pending.removeValue(forKey: id) }) {
                     entry.timeoutTask?.cancel()
                     entry.continuation.resume(
-                        throwing: RuntimeError.protocolError("ACP error \(rpcError.code): \(rpcError.message)")
+                        throwing: Self.mapRPCError(rpcError, method: entry.method, runtimeId: config.runtimeId)
                     )
                 }
 
@@ -832,7 +868,8 @@ public final class ACPClient: Sendable {
         clientVersion: String = "1.0.0",
         protocolVersion: Int = 1,
         capabilities: JSONValue = .object([:]),
-        meta: JSONValue? = nil
+        meta: JSONValue? = nil,
+        timeoutMs: Int? = nil
     ) async throws -> JSONValue {
         throw RuntimeError.unsupportedPlatform(runtime: "acp")
     }
@@ -849,7 +886,8 @@ public final class ACPClient: Sendable {
     public func newSession(
         cwd: String,
         mcpServers: [ACPMCPServerConfig] = [],
-        meta: JSONValue? = nil
+        meta: JSONValue? = nil,
+        timeoutMs: Int? = nil
     ) async throws -> ACPSessionInfo {
         throw RuntimeError.unsupportedPlatform(runtime: "acp")
     }
@@ -858,7 +896,8 @@ public final class ACPClient: Sendable {
         sessionId: String,
         cwd: String,
         mcpServers: [ACPMCPServerConfig] = [],
-        meta: JSONValue? = nil
+        meta: JSONValue? = nil,
+        timeoutMs: Int? = nil
     ) async throws -> ACPSessionInfo {
         throw RuntimeError.unsupportedPlatform(runtime: "acp")
     }
@@ -867,13 +906,14 @@ public final class ACPClient: Sendable {
         sessionId: String,
         cwd: String,
         mcpServers: [ACPMCPServerConfig] = [],
-        meta: JSONValue? = nil
+        meta: JSONValue? = nil,
+        timeoutMs: Int? = nil
     ) async throws -> ACPSessionInfo {
         throw RuntimeError.unsupportedPlatform(runtime: "acp")
     }
 
     @discardableResult
-    public func setModel(sessionId: String, modelId: String) async throws -> JSONValue {
+    public func setModel(sessionId: String, modelId: String, timeoutMs: Int? = nil) async throws -> JSONValue {
         throw RuntimeError.unsupportedPlatform(runtime: "acp")
     }
 
@@ -896,6 +936,110 @@ public final class ACPClient: Sendable {
     }
 
     #endif
+
+    // MARK: - Error classification
+
+    private static let authEligibleMethods: Set<String> = [
+        "authenticate",
+        "session/new",
+        "session/resume",
+        "session/load",
+        "session/prompt",
+    ]
+
+    /// Map an ACP JSON-RPC error object to a canonical `RuntimeError`.
+    ///
+    /// Authentication failures returned from `authenticate`, `session/new`,
+    /// `session/resume`, `session/load`, or `session/prompt` are mapped to
+    /// `RuntimeError.authFailed`; other JSON-RPC errors map to
+    /// `RuntimeError.protocolError`.
+    public static func mapRPCError(
+        _ rpcError: JSONRPCErrorObject,
+        method: String,
+        runtimeId: RuntimeIdentifier? = nil
+    ) -> RuntimeError {
+        let dataDetail = extractErrorDetail(from: rpcError.data)
+        let combinedDetail: String
+        if let dataDetail, !dataDetail.isEmpty,
+           !rpcError.message.lowercased().contains(dataDetail.lowercased()) {
+            combinedDetail = rpcError.message.isEmpty ? dataDetail : "\(rpcError.message): \(dataDetail)"
+        } else {
+            combinedDetail = rpcError.message
+        }
+
+        if isAuthenticationError(code: rpcError.code, message: combinedDetail, method: method) {
+            let label = runtimeId?.rawValue ?? "ACP"
+            let detail = combinedDetail.isEmpty ? "Authentication required" : combinedDetail
+            return .authFailed("\(label) \(method) failed (\(rpcError.code)): \(detail)")
+        }
+        return .protocolError("ACP error \(rpcError.code): \(rpcError.message)")
+    }
+
+    private static func isAuthenticationError(code: Int, message: String, method: String) -> Bool {
+        guard authEligibleMethods.contains(method) else { return false }
+        let normalized = message.lowercased()
+
+        // Standard ACP AUTH_REQUIRED code (-32000).
+        if code == -32000 {
+            if method == "authenticate" { return true }
+            return containsAuthIndicator(normalized)
+                || normalized.contains("auth")
+                || normalized.contains("credential")
+                || normalized.contains("oauth")
+                || normalized.contains("token")
+        }
+
+        // JSON-RPC Internal Error (-32603) carrying explicit authentication failure details.
+        if code == JSONRPCErrorObject.internalError {
+            return containsAuthIndicator(normalized)
+        }
+
+        return false
+    }
+
+    private static func containsAuthIndicator(_ normalized: String) -> Bool {
+        let indicators = [
+            "authentication required",
+            "authentication failed",
+            "auth required",
+            "authenticate(",
+            "no browser is available",
+            "invalid_grant",
+            "not authenticated",
+            "unauthenticated",
+            "please sign in",
+            "sign-in",
+            "sign in required",
+            "login required",
+            "please log in",
+            "acp --login",
+            "token expired",
+            "expired token",
+            "invalid token",
+            "refresh token",
+            "unauthorized",
+        ]
+        return indicators.contains { normalized.contains($0) }
+    }
+
+    private static func extractErrorDetail(from data: JSONValue?) -> String? {
+        guard let data else { return nil }
+        switch data {
+        case .string(let s):
+            let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case .object(let obj):
+            for key in ["details", "detail", "message", "error", "reason"] {
+                if case .string(let s)? = obj[key] {
+                    let trimmed = s.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { return trimmed }
+                }
+            }
+            return nil
+        default:
+            return nil
+        }
+    }
 }
 
 private extension JSONValue {

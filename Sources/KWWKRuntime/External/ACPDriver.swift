@@ -12,6 +12,9 @@ public struct ACPDriverConfig: Sendable {
     public var envRemovals: Set<String>
     public var capabilities: RuntimeCapabilities
     public var requestTimeoutMs: Int
+    /// Maximum duration (in milliseconds) allowed for each connect-phase RPC
+    /// (`initialize`, `authenticate`, `session/new`, `session/resume`, `session/load`).
+    public var connectTimeoutMs: Int
     /// Default stream inactivity watchdog (`ACP_STALL_MS`), in milliseconds.
     public var defaultStallTimeoutMs: Int
     /// Maximum bounded automatic process reopen attempts after a stall.
@@ -55,6 +58,7 @@ public struct ACPDriverConfig: Sendable {
             supportsAuth: false
         ),
         requestTimeoutMs: Int = 30_000,
+        connectTimeoutMs: Int? = nil,
         defaultStallTimeoutMs: Int = ACPDriverConfig.resolveDefaultStallMs(),
         maxStallRecoveries: Int = 1,
         filterBuiltinCodingTools: Bool = true,
@@ -69,7 +73,8 @@ public struct ACPDriverConfig: Sendable {
         self.args = args
         self.envRemovals = envRemovals
         self.capabilities = capabilities
-        self.requestTimeoutMs = requestTimeoutMs
+        self.requestTimeoutMs = max(100, requestTimeoutMs)
+        self.connectTimeoutMs = max(100, connectTimeoutMs ?? self.requestTimeoutMs)
         self.defaultStallTimeoutMs = max(100, defaultStallTimeoutMs)
         self.maxStallRecoveries = max(0, maxStallRecoveries)
         self.filterBuiltinCodingTools = filterBuiltinCodingTools
@@ -296,17 +301,25 @@ public final class ACPRuntimeSession: RuntimeSession {
                 envRemovals: driverConfig.envRemovals
             ),
             requestTimeoutMs: driverConfig.requestTimeoutMs,
-            permissionHandler: driverConfig.permissionHandler
+            permissionHandler: driverConfig.permissionHandler,
+            runtimeId: driverConfig.runtimeId
         )
         let client = ACPClient(config: clientConfig)
         try client.start()
 
         do {
-            let initRaw = try await client.initialize(capabilities: driverConfig.clientCapabilities)
+            let connectTimeoutMs = driverConfig.connectTimeoutMs
+            let initRaw = try await client.initialize(
+                capabilities: driverConfig.clientCapabilities,
+                timeoutMs: connectTimeoutMs
+            )
             let initInfo = ACPClient.parseInitializeInfo(initRaw)
             if let authMethodId = driverConfig.authMethodId,
                initInfo.authMethodIds.contains(authMethodId) {
-                _ = try await client.authenticate(methodId: authMethodId)
+                _ = try await client.authenticate(
+                    methodId: authMethodId,
+                    timeoutMs: connectTimeoutMs
+                )
             }
             let mcpServers: [ACPMCPServerConfig]
             if let mcpURL = loopbackServer.url {
@@ -328,40 +341,61 @@ public final class ACPRuntimeSession: RuntimeSession {
             if preferResume {
                 // Prefer `session/resume` over `session/load` so the agent resumes
                 // without replaying full historical `session/update` notifications.
-                if let resumed = try? await client.resumeSession(
-                    sessionId: existingId,
-                    cwd: sessionConfig.cwd,
-                    mcpServers: mcpServers,
-                    meta: meta
-                ) {
-                    sessionInfo = resumed
+                // Only fall back on non-auth protocol errors so auth failures and
+                // connect timeouts fail fast instead of burning multiple timeouts.
+                var resolved: ACPSessionInfo?
+                do {
+                    resolved = try await client.resumeSession(
+                        sessionId: existingId,
+                        cwd: sessionConfig.cwd,
+                        mcpServers: mcpServers,
+                        meta: meta,
+                        timeoutMs: connectTimeoutMs
+                    )
                     resumedExistingSession = true
-                } else if let loaded = try? await client.loadSession(
-                    sessionId: existingId,
-                    cwd: sessionConfig.cwd,
-                    mcpServers: mcpServers,
-                    meta: meta
-                ) {
-                    sessionInfo = loaded
-                    resumedExistingSession = true
+                } catch RuntimeError.protocolError {
+                    // Fall through to `session/load`.
+                }
+                if resolved == nil {
+                    do {
+                        resolved = try await client.loadSession(
+                            sessionId: existingId,
+                            cwd: sessionConfig.cwd,
+                            mcpServers: mcpServers,
+                            meta: meta,
+                            timeoutMs: connectTimeoutMs
+                        )
+                        resumedExistingSession = true
+                    } catch RuntimeError.protocolError {
+                        // Fall through to `session/new`.
+                    }
+                }
+                if let resolved {
+                    sessionInfo = resolved
                 } else {
                     sessionInfo = try await client.newSession(
                         cwd: sessionConfig.cwd,
                         mcpServers: mcpServers,
-                        meta: meta
+                        meta: meta,
+                        timeoutMs: connectTimeoutMs
                     )
                 }
             } else {
                 sessionInfo = try await client.newSession(
                     cwd: sessionConfig.cwd,
                     mcpServers: mcpServers,
-                    meta: meta
+                    meta: meta,
+                    timeoutMs: connectTimeoutMs
                 )
             }
 
             let desiredModel = state.withLockedValue { $0.currentModel }
             if !desiredModel.isEmpty, sessionInfo.model != desiredModel {
-                _ = try await client.setModel(sessionId: sessionInfo.sessionId, modelId: desiredModel)
+                _ = try await client.setModel(
+                    sessionId: sessionInfo.sessionId,
+                    modelId: desiredModel,
+                    timeoutMs: connectTimeoutMs
+                )
             }
 
             client.setUpdateHandler { [weak self] update in

@@ -1149,6 +1149,455 @@ struct ExternalRuntimeTests {
         #expect(!fm.fileExists(atPath: linkURL.path))
         #expect(fm.fileExists(atPath: outsideTarget.appendingPathComponent("secret.txt").path))
     }
+
+    // MARK: - Headless AgyDriver SSH_CONNECTION suppression, connect timeouts, and ACP auth error classification
+
+    @Test("AgyDriver injects SSH_CONNECTION=1 by default for headless auth and allows explicit opt-in interactive browser auth")
+    func agyHeadlessAuthSuppressionAndOptIn() async throws {
+        guard let python = Self.pythonPath else { return }
+
+        // 1. Default config & deterministic environment resolution helper.
+        #expect(AgyDriverConfig().allowInteractiveBrowserAuth == false)
+        #expect(
+            AgyDriver.resolveHeadlessAuthEnvironment(
+                allowInteractiveBrowserAuth: false,
+                sessionEnvironment: [:],
+                processEnvironment: [:]
+            ) == ["SSH_CONNECTION": "1"]
+        )
+        #expect(
+            AgyDriver.resolveHeadlessAuthEnvironment(
+                allowInteractiveBrowserAuth: false,
+                sessionEnvironment: ["SSH_CONNECTION": "   "],
+                processEnvironment: [:]
+            ) == ["SSH_CONNECTION": "1"]
+        )
+        #expect(
+            AgyDriver.resolveHeadlessAuthEnvironment(
+                allowInteractiveBrowserAuth: false,
+                sessionEnvironment: ["SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22"],
+                processEnvironment: [:]
+            ).isEmpty
+        )
+        #expect(
+            AgyDriver.resolveHeadlessAuthEnvironment(
+                allowInteractiveBrowserAuth: false,
+                sessionEnvironment: [:],
+                processEnvironment: ["SSH_CONNECTION": "10.0.0.1 1234 10.0.0.2 22"]
+            ).isEmpty
+        )
+        #expect(
+            AgyDriver.resolveHeadlessAuthEnvironment(
+                allowInteractiveBrowserAuth: true,
+                sessionEnvironment: [:],
+                processEnvironment: [:]
+            ).isEmpty
+        )
+
+        // 2. End-to-end subprocess environment verification.
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kwwk-agy-ssh-env-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let envDump = tmp.appendingPathComponent("ssh_env.json")
+        let fakeAgyScript = """
+        #!\(python)
+        import json, os, sys
+
+        with open(\(String(reflecting: envDump.path)), "w") as f:
+            json.dump({"ssh_connection": os.environ.get("SSH_CONNECTION")}, f)
+
+        def send(obj):
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            mid = msg.get("id")
+            if method == "initialize":
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "protocolVersion": 1,
+                        "authMethods": [{"id": "oauth-personal"}],
+                    },
+                })
+            elif method == "authenticate":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"ok": True}})
+            elif method == "session/new":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-ssh", "modelId": "gemini-4-neon-high"}})
+        """
+        let fakeAgy = try writeExecutableScript(fakeAgyScript, name: "fake-agy-ssh", in: tmp)
+
+        // Default (allowInteractiveBrowserAuth == false): injects SSH_CONNECTION=1 when unset.
+        let defaultDriver = AgyDriver(config: AgyDriverConfig(
+            binary: fakeAgy.path,
+            wireStopHook: false,
+            materializeSkills: false
+        ))
+        let defaultSession = try await defaultDriver.openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high"
+        ))
+        await defaultSession.close()
+        let dumpedDefault = try JSONSerialization.jsonObject(with: try Data(contentsOf: envDump)) as? [String: Any]
+        let expectedDefault = ProcessInfo.processInfo.environment["SSH_CONNECTION"].flatMap {
+            $0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : $0
+        } ?? "1"
+        #expect(dumpedDefault?["ssh_connection"] as? String == expectedDefault)
+
+        // Explicit session SSH_CONNECTION is preserved rather than overwritten by "1".
+        let preservedSession = try await defaultDriver.openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high",
+            environment: ["SSH_CONNECTION": "custom-ssh-session"]
+        ))
+        await preservedSession.close()
+        let dumpedPreserved = try JSONSerialization.jsonObject(with: try Data(contentsOf: envDump)) as? [String: Any]
+        #expect(dumpedPreserved?["ssh_connection"] as? String == "custom-ssh-session")
+
+        // Opt-in allowInteractiveBrowserAuth == true: omits injecting SSH_CONNECTION=1.
+        let interactiveDriver = AgyDriver(config: AgyDriverConfig(
+            binary: fakeAgy.path,
+            wireStopHook: false,
+            materializeSkills: false,
+            allowInteractiveBrowserAuth: true
+        ))
+        let interactiveSession = try await interactiveDriver.openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high"
+        ))
+        await interactiveSession.close()
+        let dumpedInteractive = try JSONSerialization.jsonObject(with: try Data(contentsOf: envDump)) as? [String: Any]
+        let inheritedSSH = ProcessInfo.processInfo.environment["SSH_CONNECTION"]
+        #expect(dumpedInteractive?["ssh_connection"] as? String == inheritedSSH)
+    }
+
+    @Test("ACPDriver and ACPClient time out cleanly when authenticate hangs and terminate the subprocess")
+    func acpAuthenticateTimeoutTerminatesSubprocess() async throws {
+        guard let python = Self.pythonPath else { return }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kwwk-acp-auth-timeout-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let pidFile = tmp.appendingPathComponent("hanging.pid")
+        let hangingScript = """
+        #!\(python)
+        import json, os, sys, time
+
+        with open(\(String(reflecting: pidFile.path)), "w") as f:
+            f.write(str(os.getpid()))
+
+        def send(obj):
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            mid = msg.get("id")
+            if method == "initialize":
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "protocolVersion": 1,
+                        "authMethods": [{"id": "oauth-personal"}],
+                    },
+                })
+            elif method == "authenticate":
+                # Simulate an interactive loopback browser flow that never finishes.
+                time.sleep(60)
+        """
+        let fakeHanging = try writeExecutableScript(hangingScript, name: "fake-acp-hang", in: tmp)
+
+        // 1. ACPDriver bounds authenticate with connectTimeoutMs and kills the subprocess on timeout.
+        let driver = ACPDriver(config: ACPDriverConfig(
+            runtimeId: .agy,
+            command: fakeHanging.path,
+            requestTimeoutMs: 5_000,
+            connectTimeoutMs: 400,
+            authMethodId: "oauth-personal"
+        ))
+
+        let start = Date()
+        do {
+            _ = try await driver.openSession(RuntimeSessionConfig(cwd: tmp.path, model: "gemini-4-neon-high"))
+            Issue.record("Expected openSession to time out during hanging authenticate")
+        } catch let error as RuntimeError {
+            if case .timeout(let msg) = error {
+                #expect(msg.contains("authenticate"))
+            } else {
+                Issue.record("Expected RuntimeError.timeout, got \(error)")
+            }
+        }
+        #expect(Date().timeIntervalSince(start) < 5.0)
+
+        let childPid = try #require(
+            Int32(try String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines))
+        )
+        let deadline = DispatchTime.now().uptimeNanoseconds + 2_000_000_000
+        while isProcessAliveAndNotZombie(childPid) && DispatchTime.now().uptimeNanoseconds < deadline {
+            try? await Task.sleep(nanoseconds: 50_000_000)
+        }
+        #expect(!isProcessAliveAndNotZombie(childPid))
+
+        // 2. Direct ACPClient.authenticate(methodId:) without explicit timeoutMs still uses requestTimeoutMs.
+        let client = ACPClient(config: ACPClientConfig(
+            process: StdioProcessConfig(command: fakeHanging.path, cwd: tmp.path),
+            requestTimeoutMs: 300,
+            runtimeId: .agy
+        ))
+        try client.start()
+        defer { Task { await client.close(graceMs: 300) } }
+
+        _ = try await client.initialize()
+        let directStart = Date()
+        do {
+            _ = try await client.authenticate(methodId: "oauth-personal")
+            Issue.record("Expected direct ACPClient.authenticate to time out instead of hanging")
+        } catch let error as RuntimeError {
+            if case .timeout(let msg) = error {
+                #expect(msg.contains("authenticate"))
+            } else {
+                Issue.record("Expected RuntimeError.timeout, got \(error)")
+            }
+        }
+        #expect(Date().timeIntervalSince(directStart) < 5.0)
+        await client.close(graceMs: 300)
+        #expect(!client.isRunning)
+    }
+
+    @Test("ACP auth JSON-RPC errors (-32000 and -32603) map to RuntimeError.authFailed while non-auth errors remain protocolError")
+    func acpAuthErrorClassification() async throws {
+        // 1. Direct classifier assertions across codes, methods, and non-auth controls.
+        let err32000 = ACPClient.mapRPCError(
+            JSONRPCErrorObject(code: -32000, message: "Authentication required"),
+            method: "session/new",
+            runtimeId: .agy
+        )
+        if case .authFailed(let msg) = err32000 {
+            #expect(msg.contains("agy"))
+            #expect(msg.contains("Authentication required"))
+        } else {
+            Issue.record("Expected .authFailed for -32000, got \(err32000)")
+        }
+
+        let err32603NoBrowser = ACPClient.mapRPCError(
+            JSONRPCErrorObject(
+                code: -32603,
+                message: #"authenticate("oauth-personal") failed: No browser is available here"#
+            ),
+            method: "authenticate",
+            runtimeId: .agy
+        )
+        if case .authFailed(let msg) = err32603NoBrowser {
+            #expect(msg.contains("agy"))
+            #expect(msg.contains("No browser is available here"))
+        } else {
+            Issue.record("Expected .authFailed for -32603 no-browser error, got \(err32603NoBrowser)")
+        }
+
+        for (method, message) in [
+            ("session/resume", "oauth2: invalid_grant: Token has been expired or revoked."),
+            ("session/load", "User is not authenticated"),
+            ("session/prompt", "Please sign in before continuing"),
+        ] {
+            let mapped = ACPClient.mapRPCError(
+                JSONRPCErrorObject(code: -32603, message: message),
+                method: method,
+                runtimeId: .agy
+            )
+            if case .authFailed(let detail) = mapped {
+                #expect(detail.contains("agy"))
+                #expect(detail.contains(message))
+            } else {
+                Issue.record("Expected .authFailed for \(method) (\(message)), got \(mapped)")
+            }
+        }
+
+        // Non-auth errors must remain `.protocolError` (e.g. so resume/load fallback still works).
+        let notFound = ACPClient.mapRPCError(
+            JSONRPCErrorObject(code: -32601, message: "Method not found"),
+            method: "session/resume",
+            runtimeId: .agy
+        )
+        if case .protocolError = notFound {} else {
+            Issue.record("Expected .protocolError for -32601, got \(notFound)")
+        }
+        let internalNonAuth = ACPClient.mapRPCError(
+            JSONRPCErrorObject(code: -32603, message: "Session not found"),
+            method: "session/resume",
+            runtimeId: .agy
+        )
+        if case .protocolError = internalNonAuth {} else {
+            Issue.record("Expected .protocolError for non-auth -32603, got \(internalNonAuth)")
+        }
+
+        // 2. End-to-end subprocess checks via AgyDriver / ACPDriver.
+        guard let python = Self.pythonPath else { return }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kwwk-acp-auth-err-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let rpcLogFile = tmp.appendingPathComponent("rpc_log.txt")
+        let fakeAuthErrorScript = """
+        #!\(python)
+        import json, os, sys
+
+        mode = os.environ.get("TEST_AUTH_ERROR_MODE", "auth_32603")
+        log_path = \(String(reflecting: rpcLogFile.path))
+
+        def send(obj):
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            mid = msg.get("id")
+            with open(log_path, "a") as f:
+                f.write(str(method) + "\\n")
+
+            if method == "initialize":
+                auth_methods = [{"id": "oauth-personal"}] if mode == "auth_32603" else []
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {"protocolVersion": 1, "authMethods": auth_methods},
+                })
+            elif method == "authenticate":
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {
+                        "code": -32603,
+                        "message": 'authenticate("oauth-personal") failed: No browser is available here',
+                    },
+                })
+            elif method == "session/new":
+                if mode == "new_32000":
+                    send({
+                        "jsonrpc": "2.0",
+                        "id": mid,
+                        "error": {"code": -32000, "message": "Authentication required"},
+                    })
+                else:
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-auth", "modelId": "gemini-4-neon-high"}})
+            elif method == "session/resume":
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32000, "message": "Authentication required"},
+                })
+            elif method == "session/prompt":
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {"code": -32603, "message": "oauth2: invalid_grant"},
+                })
+        """
+        let fakeBin = try writeExecutableScript(fakeAuthErrorScript, name: "fake-acp-auth-err", in: tmp)
+
+        let agyDriver = AgyDriver(config: AgyDriverConfig(
+            binary: fakeBin.path,
+            wireStopHook: false,
+            materializeSkills: false,
+            connectTimeoutMs: 5_000
+        ))
+
+        // Case A: -32603 on `authenticate` -> RuntimeError.authFailed
+        do {
+            _ = try await agyDriver.openSession(RuntimeSessionConfig(
+                cwd: tmp.path,
+                model: "gemini-4-neon-high",
+                environment: ["TEST_AUTH_ERROR_MODE": "auth_32603"]
+            ))
+            Issue.record("Expected RuntimeError.authFailed for authenticate -32603")
+        } catch let error as RuntimeError {
+            if case .authFailed(let msg) = error {
+                #expect(msg.contains("agy"))
+                #expect(msg.contains("No browser is available here"))
+            } else {
+                Issue.record("Expected RuntimeError.authFailed, got \(error)")
+            }
+        }
+
+        // Case B: -32000 on `session/new` -> RuntimeError.authFailed
+        do {
+            _ = try await agyDriver.openSession(RuntimeSessionConfig(
+                cwd: tmp.path,
+                model: "gemini-4-neon-high",
+                environment: ["TEST_AUTH_ERROR_MODE": "new_32000"]
+            ))
+            Issue.record("Expected RuntimeError.authFailed for session/new -32000")
+        } catch let error as RuntimeError {
+            if case .authFailed(let msg) = error {
+                #expect(msg.contains("agy"))
+                #expect(msg.contains("Authentication required"))
+            } else {
+                Issue.record("Expected RuntimeError.authFailed, got \(error)")
+            }
+        }
+
+        // Case C: -32000 on `session/resume` fails fast without falling through to session/load or session/new.
+        try? FileManager.default.removeItem(at: rpcLogFile)
+        do {
+            _ = try await agyDriver.resumeSession(RuntimeResumeConfig(
+                runtimeSessionId: "prev-sess",
+                config: RuntimeSessionConfig(
+                    cwd: tmp.path,
+                    model: "gemini-4-neon-high",
+                    environment: ["TEST_AUTH_ERROR_MODE": "resume_32000"]
+                )
+            ))
+            Issue.record("Expected RuntimeError.authFailed for session/resume -32000")
+        } catch let error as RuntimeError {
+            if case .authFailed(let msg) = error {
+                #expect(msg.contains("Authentication required"))
+            } else {
+                Issue.record("Expected RuntimeError.authFailed, got \(error)")
+            }
+        }
+        let loggedMethods = (try? String(contentsOf: rpcLogFile, encoding: .utf8))?
+            .split(separator: "\n")
+            .map(String.init) ?? []
+        #expect(loggedMethods == ["initialize", "session/resume"])
+
+        // Case D: -32603 `invalid_grant` on `session/prompt` -> RuntimeError.authFailed
+        let promptSession = try await agyDriver.openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high",
+            environment: ["TEST_AUTH_ERROR_MODE": "prompt_invalid_grant"]
+        ))
+        defer { Task { await promptSession.close() } }
+        do {
+            try await promptSession.sendPrompt("hello")
+            Issue.record("Expected RuntimeError.authFailed for session/prompt invalid_grant")
+        } catch let error as RuntimeError {
+            if case .authFailed(let msg) = error {
+                #expect(msg.contains("agy"))
+                #expect(msg.contains("invalid_grant"))
+            } else {
+                Issue.record("Expected RuntimeError.authFailed, got \(error)")
+            }
+        }
+        await promptSession.close()
+    }
 }
 
 #endif
