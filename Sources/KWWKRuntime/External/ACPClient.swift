@@ -456,7 +456,8 @@ public final class ACPClient: Sendable {
         text: String,
         images: [ImageContent] = [],
         meta: JSONValue? = nil,
-        timeoutMs: Int? = nil
+        timeoutMs: Int? = nil,
+        onDispatched: (@Sendable (Result<Void, Error>) -> Void)? = nil
     ) async throws -> ACPPromptResult {
         var blocks: [JSONValue] = [
             .object(["type": .string("text"), "text": .string(text)]),
@@ -473,7 +474,12 @@ public final class ACPClient: Sendable {
             "prompt": .array(blocks),
         ]
         if let meta { params["_meta"] = meta }
-        let result = try await request(method: "session/prompt", params: .object(params), timeoutMs: timeoutMs)
+        let result = try await request(
+            method: "session/prompt",
+            params: .object(params),
+            timeoutMs: timeoutMs,
+            onDispatched: onDispatched
+        )
         return parsePromptResult(result)
     }
 
@@ -485,10 +491,15 @@ public final class ACPClient: Sendable {
     }
 
     /// Send an arbitrary JSON-RPC request and await its `result`.
+    ///
+    /// When `onDispatched` is provided, it is invoked exactly once as soon as
+    /// the request frame has been written to the child process stdin pipe (or
+    /// immediately with `.failure` if the request could not be sent).
     public func request(
         method: String,
         params: JSONValue?,
-        timeoutMs: Int?
+        timeoutMs: Int?,
+        onDispatched: (@Sendable (Result<Void, Error>) -> Void)? = nil
     ) async throws -> JSONValue {
         let id = state.withLockedValue { state -> JSONRPCID in
             let current = state.nextId
@@ -512,9 +523,11 @@ public final class ACPClient: Sendable {
                 }
                 switch outcome {
                 case .closed:
+                    onDispatched?(.failure(RuntimeError.sessionClosed))
                     continuation.resume(throwing: RuntimeError.sessionClosed)
                     return
                 case .cancelled:
+                    onDispatched?(.failure(CancellationError()))
                     continuation.resume(throwing: CancellationError())
                     return
                 case .inserted:
@@ -524,12 +537,14 @@ public final class ACPClient: Sendable {
                 do {
                     try supervisor.send(.request(id: id, method: method, params: params))
                 } catch {
+                    onDispatched?(.failure(error))
                     if let removed = state.withLockedValue({ $0.pending.removeValue(forKey: id) }) {
                         removed.timeoutTask?.cancel()
                         removed.continuation.resume(throwing: error)
                     }
                     return
                 }
+                onDispatched?(.success(()))
 
                 if let timeoutMs, timeoutMs > 0 {
                     let timer = Task { [weak self] in

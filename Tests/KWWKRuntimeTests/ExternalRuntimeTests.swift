@@ -173,6 +173,7 @@ struct ExternalRuntimeTests {
         args = sys.argv[1:]
         lock = threading.Lock()
         cancelled = threading.Event()
+        superseded = threading.Event()
         meta_recorded = {}
         mcp_info = {}
         current_model = "gemini-3.5-pro"
@@ -254,12 +255,16 @@ struct ExternalRuntimeTests {
                 return
 
             if "SLOW_STEERABLE" in text:
+                superseded.clear()
                 send({"jsonrpc": "2.0", "method": "session/update", "params": {
                     "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "Starting slow task..."}}
                 }})
                 for _ in range(100):
                     if cancelled.is_set():
                         send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+                        return
+                    if superseded.is_set():
+                        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
                         return
                     time.sleep(0.02)
                 send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
@@ -318,6 +323,7 @@ struct ExternalRuntimeTests {
             elif method == "session/cancel":
                 cancelled.set()
             elif method == "session/prompt":
+                superseded.set()
                 threading.Thread(target=handle_prompt, args=(mid, params), daemon=True).start()
         """
         let fakeAgy = try writeExecutableScript(fakeAgyScript, name: "fake-agy", in: tmp)
@@ -2510,6 +2516,300 @@ struct ExternalRuntimeTests {
             }
         }
         await promptSession.close()
+    }
+
+    @Test("AgyDriver defaults to concurrentPrompt steer: never sends session/cancel, preserves active background tools across rapid steers, and emits one merged turnEnd")
+    func agyConcurrentPromptSteerPreservesBackgroundToolsAndNeverSendsCancel() async throws {
+        guard let python = Self.pythonPath else { return }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kwwk-agy-concurrent-steer-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let stateFile = tmp.appendingPathComponent("steer_state.json")
+        let fakeAgyScript = """
+        #!\(python)
+        import json, os, sys, threading, time
+
+        STATE_FILE = \(String(reflecting: stateFile.path))
+        lock = threading.Lock()
+        state = {"cancel_count": 0, "prompts": []}
+        active_prompt = {"id": None, "superseded": None}
+
+        def save():
+            with open(STATE_FILE, "w") as f:
+                json.dump(state, f)
+
+        def send(obj):
+            with lock:
+                sys.stdout.write(json.dumps(obj) + "\\n")
+                sys.stdout.flush()
+
+        def supersede_current():
+            with lock:
+                ev = active_prompt.get("superseded")
+                if ev is not None:
+                    ev.set()
+
+        def handle_prompt(mid, text, superseded_ev):
+            if text == "START_BG":
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call", "toolCallId": "bg_1", "status": "in_progress", "title": "background build"}
+                }})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "BG_STARTED;"}}
+                }})
+                # Wait until superseded by a concurrent session/prompt (never cancelled).
+                superseded_ev.wait(timeout=5.0)
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 100, "outputTokens": 20}
+                }})
+                return
+
+            if text == "STEER_1":
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ACK_1;"}}
+                }})
+                superseded_ev.wait(timeout=5.0)
+                send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                return
+
+            if text == "STEER_2":
+                # Sleep longer than the 500ms stall watchdog while bg_1 is still active
+                # to prove concurrent steer did not wipe activeToolCallIDs.
+                time.sleep(0.75)
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "tool_call_update", "toolCallId": "bg_1", "status": "completed", "title": "background build"}
+                }})
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "ACK_2_BG_DONE"}}
+                }})
+                send({"jsonrpc": "2.0", "id": mid, "result": {
+                    "stopReason": "end_turn",
+                    "usage": {"inputTokens": 50, "outputTokens": 10}
+                }})
+                return
+
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+
+        save()
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            mid = msg.get("id")
+            params = msg.get("params") or {}
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentInfo": {"name": "fake-agy"}}})
+            elif method in ("session/new", "session/load", "session/resume"):
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "agy-concurrent-1", "modelId": "gemini-4-neon-high"}})
+            elif method == "session/cancel":
+                with lock:
+                    state["cancel_count"] += 1
+                    save()
+                supersede_current()
+            elif method == "session/prompt":
+                blocks = params.get("prompt") or []
+                text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+                with lock:
+                    state["prompts"].append(text)
+                    save()
+                    prev_ev = active_prompt.get("superseded")
+                    new_ev = threading.Event()
+                    active_prompt["id"] = mid
+                    active_prompt["superseded"] = new_ev
+                if prev_ev is not None:
+                    prev_ev.set()
+                threading.Thread(target=handle_prompt, args=(mid, text, new_ev), daemon=True).start()
+        """
+        let fakeAgy = try writeExecutableScript(fakeAgyScript, name: "fake-agy-concurrent-steer", in: tmp)
+
+        let config = AgyDriverConfig(
+            binary: fakeAgy.path,
+            defaultStallTimeoutMs: 500,
+            maxStallRecoveries: 0,
+            wireStopHook: false,
+            materializeSkills: false
+        )
+        #expect(config.steerStrategy == .concurrentPrompt)
+
+        let turnStarts = NIOLockedValueBox(0)
+        let driver = AgyDriver(config: config)
+        let session = try await driver.openSession(RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "gemini-4-neon-high",
+            onTurnStart: {
+                turnStarts.withLockedValue { $0 += 1 }
+            }
+        ))
+
+        let eventsBox = NIOLockedValueBox<[RuntimeEvent]>([])
+        let sawBgTool = NIOLockedValueBox(false)
+        let consumer = Task {
+            do {
+                for try await ev in session.events {
+                    eventsBox.withLockedValue { $0.append(ev) }
+                    if case .toolCallStart(let id, _, _) = ev, id == "bg_1" {
+                        sawBgTool.withLockedValue { $0 = true }
+                    }
+                }
+            } catch {}
+        }
+
+        let runTask = Task {
+            try await session.sendPrompt("START_BG")
+        }
+
+        let deadline = DispatchTime.now().uptimeNanoseconds + 3_000_000_000
+        while !sawBgTool.withLockedValue({ $0 }) && DispatchTime.now().uptimeNanoseconds < deadline {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let didSeeBgTool = sawBgTool.withLockedValue { $0 }
+        #expect(didSeeBgTool)
+
+        // Rapid double steer while bg_1 is running
+        try await session.steer("STEER_1")
+        try await session.steer("STEER_2")
+
+        // Background tool must still be tracked as active right after steering
+        let midIdle = await session.idleCheck()
+        #expect(!midIdle.isIdle)
+        #expect(midIdle.pendingToolCalls == 1)
+
+        try await runTask.value
+        await session.close()
+        await consumer.value
+
+        let persisted = try JSONSerialization.jsonObject(with: try Data(contentsOf: stateFile)) as? [String: Any]
+        #expect(persisted?["cancel_count"] as? Int == 0)
+        #expect(persisted?["prompts"] as? [String] == ["START_BG", "STEER_1", "STEER_2"])
+
+        let events = eventsBox.withLockedValue { $0 }
+        let turnStartEvents = events.filter { if case .turnStart = $0 { return true }; return false }
+        let turnEndInfos = events.compactMap { if case .turnEnd(let info) = $0 { return info }; return nil }
+        #expect(turnStartEvents.count == 1)
+        #expect(turnEndInfos.count == 1)
+        #expect(turnEndInfos.first?.stopReason == .stop)
+        #expect(turnEndInfos.first?.usage?.input == 150)
+        #expect(turnEndInfos.first?.usage?.output == 30)
+        #expect(turnEndInfos.first?.finalText == "BG_STARTED;ACK_1;ACK_2_BG_DONE")
+        #expect(turnStarts.withLockedValue({ $0 }) == 3)
+    }
+
+    @Test("AgyDriver explicit abort still sends session/cancel and generic ACPDriver defaults to cancelThenPrompt")
+    func agyAbortStillSendsCancelAndGenericACPDefaultsToCancelThenPrompt() async throws {
+        guard let python = Self.pythonPath else { return }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kwwk-acp-steer-strategy-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let cancelFile = tmp.appendingPathComponent("cancels.txt")
+        let fakeScript = """
+        #!\(python)
+        import json, sys, threading, time
+
+        CANCEL_FILE = \(String(reflecting: cancelFile.path))
+        lock = threading.Lock()
+        cancelled = threading.Event()
+
+        def send(obj):
+            with lock:
+                sys.stdout.write(json.dumps(obj) + "\\n")
+                sys.stdout.flush()
+
+        def handle_prompt(mid, text):
+            cancelled.clear()
+            if text == "WAIT_FOREVER":
+                send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                    "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "WORKING"}}
+                }})
+                if cancelled.wait(timeout=5.0):
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+                else:
+                    send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+                return
+            send({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": f"DONE:{text}"}}
+            }})
+            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            mid = msg.get("id")
+            params = msg.get("params") or {}
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+            elif method in ("session/new", "session/load", "session/resume"):
+                send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "s-1", "modelId": "m-1"}})
+            elif method == "session/cancel":
+                with open(CANCEL_FILE, "a") as f:
+                    f.write("cancel\\n")
+                cancelled.set()
+            elif method == "session/prompt":
+                blocks = params.get("prompt") or []
+                text = " ".join(b.get("text", "") for b in blocks if b.get("type") == "text")
+                threading.Thread(target=handle_prompt, args=(mid, text), daemon=True).start()
+        """
+        let fakeBin = try writeExecutableScript(fakeScript, name: "fake-acp-cancel", in: tmp)
+
+        // 1. Generic ACPDriverConfig defaults to `.cancelThenPrompt` and sends `session/cancel` on steer.
+        let genericConfig = ACPDriverConfig(runtimeId: .agy, command: fakeBin.path)
+        #expect(genericConfig.steerStrategy == .cancelThenPrompt)
+        let genericSession = try await ACPDriver(config: genericConfig).openSession(RuntimeSessionConfig(cwd: tmp.path, model: "m-1"))
+        let sawWorking1 = NIOLockedValueBox(false)
+        let unsub1 = genericSession.subscribe { ev in
+            if case .textDelta("WORKING") = ev { sawWorking1.withLockedValue { $0 = true } }
+        }
+        let t1 = Task { try await genericSession.sendPrompt("WAIT_FOREVER") }
+        let d1 = DispatchTime.now().uptimeNanoseconds + 3_000_000_000
+        while !sawWorking1.withLockedValue({ $0 }) && DispatchTime.now().uptimeNanoseconds < d1 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        try await genericSession.steer("TAKEOVER")
+        try await t1.value
+        unsub1()
+        await genericSession.close()
+
+        let cancelsAfterGeneric = (try? String(contentsOf: cancelFile, encoding: .utf8))?.split(separator: "\n").count ?? 0
+        #expect(cancelsAfterGeneric == 1)
+
+        // 2. AgyDriver explicit abort() still sends `session/cancel`.
+        try? FileManager.default.removeItem(at: cancelFile)
+        let agySession = try await AgyDriver(config: AgyDriverConfig(
+            binary: fakeBin.path,
+            wireStopHook: false,
+            materializeSkills: false
+        )).openSession(RuntimeSessionConfig(cwd: tmp.path, model: "m-1"))
+        let sawWorking2 = NIOLockedValueBox(false)
+        let endReason = NIOLockedValueBox<StopReason?>(nil)
+        let unsub2 = agySession.subscribe { ev in
+            switch ev {
+            case .textDelta("WORKING"): sawWorking2.withLockedValue { $0 = true }
+            case .turnEnd(let info): endReason.withLockedValue { $0 = info.stopReason }
+            default: break
+            }
+        }
+        let t2 = Task { try await agySession.sendPrompt("WAIT_FOREVER") }
+        let d2 = DispatchTime.now().uptimeNanoseconds + 3_000_000_000
+        while !sawWorking2.withLockedValue({ $0 }) && DispatchTime.now().uptimeNanoseconds < d2 {
+            try? await Task.sleep(nanoseconds: 20_000_000)
+        }
+        await agySession.abort()
+        try await t2.value
+        unsub2()
+        await agySession.close()
+
+        let cancelsAfterAbort = (try? String(contentsOf: cancelFile, encoding: .utf8))?.split(separator: "\n").count ?? 0
+        #expect(cancelsAfterAbort == 1)
+        #expect(endReason.withLockedValue({ $0 }) == .aborted)
     }
 }
 

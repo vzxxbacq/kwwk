@@ -4,6 +4,21 @@ import KWWKAI
 import KWWKMCP
 import NIOConcurrencyHelpers
 
+/// Strategy used by `ACPRuntimeSession.steer(_:)` when a prompt turn is
+/// already in flight.
+public enum ACPSteerStrategy: Sendable, Equatable {
+    /// Legacy destructive takeover: sends `session/cancel` to abort the active
+    /// turn, waits for it to settle, and then sends the queued steer prompt.
+    case cancelThenPrompt
+
+    /// Non-destructive concurrent prompt steer (supported by `agy acp`):
+    /// sends a concurrent `session/prompt` directly on the live session
+    /// without `session/cancel`. The server supersedes the earlier prompt RPC
+    /// cleanly while keeping running foreground/background tasks and subagents
+    /// alive.
+    case concurrentPrompt
+}
+
 /// Configuration for `ACPDriver`.
 public struct ACPDriverConfig: Sendable {
     public var runtimeId: RuntimeIdentifier
@@ -19,6 +34,8 @@ public struct ACPDriverConfig: Sendable {
     public var defaultStallTimeoutMs: Int
     /// Maximum bounded automatic process reopen attempts after a stall.
     public var maxStallRecoveries: Int
+    /// Strategy used when `steer(_:)` is called during an active prompt turn.
+    public var steerStrategy: ACPSteerStrategy
     /// Whether to filter out built-in coding/task/subagent tools before exposing
     /// host tools on the loopback MCP server.
     public var filterBuiltinCodingTools: Bool
@@ -61,6 +78,7 @@ public struct ACPDriverConfig: Sendable {
         connectTimeoutMs: Int? = nil,
         defaultStallTimeoutMs: Int = ACPDriverConfig.resolveDefaultStallMs(),
         maxStallRecoveries: Int = 1,
+        steerStrategy: ACPSteerStrategy = .cancelThenPrompt,
         filterBuiltinCodingTools: Bool = true,
         mcpServerName: String = "host",
         permissionHandler: (@Sendable (ACPRequestPermissionParams) async -> ACPPermissionOutcome)? = nil,
@@ -77,6 +95,7 @@ public struct ACPDriverConfig: Sendable {
         self.connectTimeoutMs = max(100, connectTimeoutMs ?? self.requestTimeoutMs)
         self.defaultStallTimeoutMs = max(100, defaultStallTimeoutMs)
         self.maxStallRecoveries = max(0, maxStallRecoveries)
+        self.steerStrategy = steerStrategy
         self.filterBuiltinCodingTools = filterBuiltinCodingTools
         self.mcpServerName = mcpServerName
         self.permissionHandler = permissionHandler
@@ -170,8 +189,15 @@ public final class ACPRuntimeSession: RuntimeSession {
         case idle
     }
 
+    private struct InFlightConcurrentPrompt: Sendable {
+        let turnId: UInt64
+        let text: String
+        let task: Task<ACPPromptResult, Error>
+    }
+
     private struct State {
         var client: ACPClient?
+        var activePromptClient: ACPClient?
         var updatesTask: Task<Void, Never>?
         var acpSessionId: String
         var currentModel: String
@@ -190,6 +216,7 @@ public final class ACPRuntimeSession: RuntimeSession {
         var stopHookSignal: StopHookSignal = .idle
         var lastTurnEndedAt: Date?
         var takeoverQueue: [String] = []
+        var concurrentPrompts: [InFlightConcurrentPrompt] = []
         var accumulatedAssistantText = ""
         var extraEnv: [String: String] = [:]
         var pendingContextHandoff: String?
@@ -462,20 +489,33 @@ public final class ACPRuntimeSession: RuntimeSession {
         enum SteerAction {
             case startLoop
             case cancelInFlight(client: ACPClient, sessionId: String, turnId: UInt64)
+            case concurrentPrompt(client: ACPClient, sessionId: String)
             case queuedOnly
         }
 
         let action: SteerAction = try state.withLockedValue { state in
             if state.closed { throw RuntimeError.sessionClosed }
             if state.activeLoop {
-                state.takeoverQueue.append(text)
-                if let client = state.client,
-                   let turnId = state.inFlightTurnId,
-                   state.cancelledTurnId != turnId {
-                    state.cancelledTurnId = turnId
-                    return .cancelInFlight(client: client, sessionId: state.acpSessionId, turnId: turnId)
+                switch driverConfig.steerStrategy {
+                case .concurrentPrompt:
+                    if let client = state.activePromptClient,
+                       client.isRunning,
+                       state.promptInFlight {
+                        return .concurrentPrompt(client: client, sessionId: state.acpSessionId)
+                    }
+                    state.takeoverQueue.append(text)
+                    return .queuedOnly
+
+                case .cancelThenPrompt:
+                    state.takeoverQueue.append(text)
+                    if let client = state.client,
+                       let turnId = state.inFlightTurnId,
+                       state.cancelledTurnId != turnId {
+                        state.cancelledTurnId = turnId
+                        return .cancelInFlight(client: client, sessionId: state.acpSessionId, turnId: turnId)
+                    }
+                    return .queuedOnly
                 }
-                return .queuedOnly
             }
             state.activeLoop = true
             return .startLoop
@@ -491,8 +531,118 @@ public final class ACPRuntimeSession: RuntimeSession {
             if stillActive {
                 try? await client.cancel(sessionId: sessionId)
             }
+        case .concurrentPrompt(let client, let sessionId):
+            try await dispatchConcurrentSteer(client: client, sessionId: sessionId, text: text)
         case .queuedOnly:
             break
+        }
+    }
+
+    private func dispatchConcurrentSteer(
+        client: ACPClient,
+        sessionId: String,
+        text: String
+    ) async throws {
+        if let onTurnStart = sessionConfig.onTurnStart {
+            await onTurnStart()
+        }
+
+        enum DispatchDecision {
+            case dispatched(
+                turnId: UInt64,
+                dispatchBox: NIOLockedValueBox<(result: Result<Void, Error>?, continuation: CheckedContinuation<Void, Error>?)>
+            )
+            case queuedOnly
+            case startFreshLoop
+        }
+
+        let decision: DispatchDecision = try state.withLockedValue { state in
+            if state.closed { throw RuntimeError.sessionClosed }
+            if state.activeLoop,
+               state.promptInFlight,
+               state.activePromptClient === client,
+               client.isRunning
+            {
+                state.turnSequence &+= 1
+                let newTurnId = state.turnSequence
+                state.inFlightTurnId = newTurnId
+                if state.stopHookEnabled {
+                    state.stopHookIdle = false
+                    state.stopHookSignal = .none
+                    state.lastTurnEndedAt = nil
+                }
+                let promptText = RuntimeContextHandoff.prependInlineHandoff(state.pendingContextHandoff, to: text)
+                let dispatchBox = NIOLockedValueBox<(result: Result<Void, Error>?, continuation: CheckedContinuation<Void, Error>?)>((nil, nil))
+                let promptTask = Task<ACPPromptResult, Error> {
+                    try await client.prompt(
+                        sessionId: sessionId,
+                        text: promptText,
+                        images: [],
+                        meta: nil,
+                        timeoutMs: nil,
+                        onDispatched: { result in
+                            let cont = dispatchBox.withLockedValue { box -> CheckedContinuation<Void, Error>? in
+                                if let c = box.continuation {
+                                    box.continuation = nil
+                                    return c
+                                }
+                                box.result = result
+                                return nil
+                            }
+                            cont?.resume(with: result)
+                        }
+                    )
+                }
+                state.concurrentPrompts.append(InFlightConcurrentPrompt(
+                    turnId: newTurnId,
+                    text: text,
+                    task: promptTask
+                ))
+                return .dispatched(turnId: newTurnId, dispatchBox: dispatchBox)
+            }
+            if state.activeLoop {
+                state.takeoverQueue.append(text)
+                return .queuedOnly
+            }
+            state.activeLoop = true
+            return .startFreshLoop
+        }
+
+        switch decision {
+        case .dispatched(let newTurnId, let dispatchBox):
+            client.touchActivity()
+            do {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                    let ready = dispatchBox.withLockedValue { box -> Result<Void, Error>? in
+                        if let r = box.result {
+                            box.result = nil
+                            return r
+                        }
+                        box.continuation = continuation
+                        return nil
+                    }
+                    if let ready {
+                        continuation.resume(with: ready)
+                    }
+                }
+            } catch {
+                let removed = state.withLockedValue { state -> InFlightConcurrentPrompt? in
+                    guard let idx = state.concurrentPrompts.firstIndex(where: { $0.turnId == newTurnId }) else {
+                        return nil
+                    }
+                    return state.concurrentPrompts.remove(at: idx)
+                }
+                removed?.task.cancel()
+                throw error
+            }
+        case .queuedOnly:
+            break
+        case .startFreshLoop:
+            try await executePromptLoop(
+                initialText: text,
+                options: RuntimePromptOptions(),
+                skipInitialOnTurnStart: true
+            )
         }
     }
 
@@ -525,10 +675,12 @@ public final class ACPRuntimeSession: RuntimeSession {
     }
 
     public func close() async {
-        let (client, updatesTask) = state.withLockedValue { state -> (ACPClient?, Task<Void, Never>?) in
+        let (client, updatesTask, pendingConcurrent) = state.withLockedValue {
+            state -> (ACPClient?, Task<Void, Never>?, [InFlightConcurrentPrompt]) in
             state.closed = true
             state.activeLoop = false
             state.promptInFlight = false
+            state.activePromptClient = nil
             state.inFlightTurnId = nil
             state.cancelledTurnId = nil
             state.activeToolCallIDs.removeAll()
@@ -539,11 +691,16 @@ public final class ACPRuntimeSession: RuntimeSession {
                 state.lastTurnEndedAt = Date()
             }
             state.takeoverQueue.removeAll()
+            let concurrent = state.concurrentPrompts
+            state.concurrentPrompts.removeAll()
             let c = state.client
             let u = state.updatesTask
             state.client = nil
             state.updatesTask = nil
-            return (c, u)
+            return (c, u, concurrent)
+        }
+        for item in pendingConcurrent {
+            item.task.cancel()
         }
         updatesTask?.cancel()
         await client?.close()
@@ -571,7 +728,8 @@ public final class ACPRuntimeSession: RuntimeSession {
                     if !state.activeLoop
                         && !state.promptInFlight
                         && activeToolCount == 0
-                        && state.takeoverQueue.isEmpty,
+                        && state.takeoverQueue.isEmpty
+                        && state.concurrentPrompts.isEmpty,
                        let endedAt = state.lastTurnEndedAt,
                        Date().timeIntervalSince(endedAt) >= graceSeconds
                     {
@@ -587,6 +745,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                 && !state.promptInFlight
                 && activeToolCount == 0
                 && state.takeoverQueue.isEmpty
+                && state.concurrentPrompts.isEmpty
                 && hookAllowsIdle
             return RuntimeIdleState(
                 isIdle: isIdle,
@@ -600,14 +759,24 @@ public final class ACPRuntimeSession: RuntimeSession {
 
     // MARK: - Prompt loop, takeover & stall recovery
 
-    private func executePromptLoop(initialText: String, options: RuntimePromptOptions) async throws {
+    private func executePromptLoop(
+        initialText: String,
+        options: RuntimePromptOptions,
+        skipInitialOnTurnStart: Bool = false
+    ) async throws {
         var nextText: String? = initialText
         var nextOptions = options
+        var skipFirstHook = skipInitialOnTurnStart
 
         do {
             while let promptText = nextText {
                 nextText = nil
-                try await runSingleTurnWithStallRecovery(text: promptText, options: nextOptions)
+                try await runSingleTurnWithStallRecovery(
+                    text: promptText,
+                    options: nextOptions,
+                    skipInitialOnTurnStart: skipFirstHook
+                )
+                skipFirstHook = false
                 nextOptions = RuntimePromptOptions()
 
                 // Atomically drain queued takeover steers or release `activeLoop`
@@ -623,32 +792,47 @@ public final class ACPRuntimeSession: RuntimeSession {
                 }
             }
         } catch {
-            state.withLockedValue { state in
+            let leftover = state.withLockedValue { state -> [InFlightConcurrentPrompt] in
                 state.activeLoop = false
                 state.promptInFlight = false
+                state.activePromptClient = nil
                 state.inFlightTurnId = nil
                 state.activeToolCallIDs.removeAll()
                 state.completedToolCallIDs.removeAll()
+                let items = state.concurrentPrompts
+                state.concurrentPrompts.removeAll()
                 if state.stopHookEnabled {
                     state.stopHookIdle = true
                     state.stopHookSignal = .idle
                     state.lastTurnEndedAt = Date()
                 }
+                return items
+            }
+            for item in leftover {
+                item.task.cancel()
             }
             throw error
         }
     }
 
-    private func runSingleTurnWithStallRecovery(text: String, options: RuntimePromptOptions) async throws {
+    private func runSingleTurnWithStallRecovery(
+        text: String,
+        options: RuntimePromptOptions,
+        skipInitialOnTurnStart: Bool = false
+    ) async throws {
         let stallTimeoutMs = sessionConfig.stallTimeoutMs ?? driverConfig.defaultStallTimeoutMs
         var recoveriesRemaining = driverConfig.maxStallRecoveries
+        var currentText = text
+        var currentOptions = options
+        var skipHookThisAttempt = skipInitialOnTurnStart
 
         while true {
             // Invoke host turn-start hook at the beginning of EVERY turn attempt
             // (initial turn, takeover turn, and stall-recovery retry).
-            if let onTurnStart = sessionConfig.onTurnStart {
+            if !skipHookThisAttempt, let onTurnStart = sessionConfig.onTurnStart {
                 await onTurnStart()
             }
+            skipHookThisAttempt = false
 
             let existingClient: ACPClient? = try state.withLockedValue { state in
                 if state.closed { throw RuntimeError.sessionClosed }
@@ -688,6 +872,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                 let tid = state.turnSequence
                 state.inFlightTurnId = tid
                 state.promptInFlight = true
+                state.activePromptClient = client
                 state.activeToolCallIDs.removeAll()
                 state.completedToolCallIDs.removeAll()
                 state.turnHadToolCalls = false
@@ -732,60 +917,123 @@ public final class ACPRuntimeSession: RuntimeSession {
                 }
             }
 
+            var activeTurnId = turnId
+            let initialPendingHandoff = state.withLockedValue { $0.pendingContextHandoff }
+            let initialPromptText = RuntimeContextHandoff.prependInlineHandoff(initialPendingHandoff, to: currentText)
+            let initialOptions = currentOptions
+            var activePromptTask = Task<ACPPromptResult, Error> {
+                try await client.prompt(
+                    sessionId: sessionId,
+                    text: initialPromptText,
+                    images: initialOptions.images,
+                    meta: initialOptions.metadata.isEmpty ? nil : .object(initialOptions.metadata),
+                    timeoutMs: initialOptions.timeoutMs
+                )
+            }
+            var accumulatedUsage: Usage?
+
             defer {
                 turnGate.withLockedValue { $0.completed = true }
                 watchdog.cancel()
-                state.withLockedValue { state in
+                activePromptTask.cancel()
+                let leftover = state.withLockedValue { state -> [InFlightConcurrentPrompt] in
                     state.promptInFlight = false
-                    if state.inFlightTurnId == turnId {
+                    state.activePromptClient = nil
+                    if state.inFlightTurnId == activeTurnId {
                         state.inFlightTurnId = nil
                     }
                     state.activeToolCallIDs.removeAll()
                     state.completedToolCallIDs.removeAll()
                     state.lastTurnEndedAt = Date()
+                    let items = state.concurrentPrompts
+                    state.concurrentPrompts.removeAll()
+                    return items
+                }
+                for item in leftover {
+                    item.task.cancel()
                 }
             }
 
             do {
-                let pendingHandoff = state.withLockedValue { $0.pendingContextHandoff }
-                let promptText = RuntimeContextHandoff.prependInlineHandoff(pendingHandoff, to: text)
-                let result = try await client.prompt(
-                    sessionId: sessionId,
-                    text: promptText,
-                    images: options.images,
-                    meta: options.metadata.isEmpty ? nil : .object(options.metadata),
-                    timeoutMs: options.timeoutMs
-                )
-                turnGate.withLockedValue { $0.completed = true }
-                watchdog.cancel()
-                state.withLockedValue { $0.pendingContextHandoff = nil }
+                while true {
+                    let result: ACPPromptResult
+                    do {
+                        result = try await activePromptTask.value
+                    } catch {
+                        let wasStalled = turnGate.withLockedValue { $0.stalled }
+                        if !wasStalled, client.isRunning {
+                            let nextConcurrent = state.withLockedValue { state -> InFlightConcurrentPrompt? in
+                                guard !state.closed, !state.concurrentPrompts.isEmpty else { return nil }
+                                return state.concurrentPrompts.removeFirst()
+                            }
+                            if let nextConcurrent {
+                                activeTurnId = nextConcurrent.turnId
+                                currentText = nextConcurrent.text
+                                currentOptions = RuntimePromptOptions()
+                                activePromptTask = nextConcurrent.task
+                                client.touchActivity()
+                                continue
+                            }
+                        }
+                        throw error
+                    }
 
-                let finalText = state.withLockedValue { $0.accumulatedAssistantText }
-                let noticeFailure = RuntimeNoticeFailureClassifier.classify(finalText)
-                if let noticeFailure {
-                    await eventHub.emit(.noticeFailure(noticeFailure))
-                }
-                let reachedMaxTurns = Self.isMaxTurnsStopReason(result.stopReason)
-                let stopReason = Self.mapStopReason(result.stopReason, hasFailure: noticeFailure != nil)
-                if stopReason == .aborted || stopReason == .error {
-                    state.withLockedValue { state in
-                        if state.stopHookEnabled, state.stopHookSignal == .none {
-                            state.stopHookIdle = true
-                            state.stopHookSignal = .idle
+                    state.withLockedValue { $0.pendingContextHandoff = nil }
+                    accumulatedUsage = Self.mergeUsage(accumulatedUsage, result.usage)
+
+                    // Atomically adopt the next in-flight concurrent steer RPC
+                    // (preserving active background tool calls and avoiding a
+                    // premature `.turnEnd`) or finish this turn's prompt slot.
+                    let nextConcurrent = state.withLockedValue { state -> InFlightConcurrentPrompt? in
+                        if !state.closed, !state.concurrentPrompts.isEmpty {
+                            return state.concurrentPrompts.removeFirst()
+                        }
+                        state.promptInFlight = false
+                        state.activePromptClient = nil
+                        if state.inFlightTurnId == activeTurnId {
+                            state.inFlightTurnId = nil
+                        }
+                        return nil
+                    }
+                    if let nextConcurrent {
+                        activeTurnId = nextConcurrent.turnId
+                        currentText = nextConcurrent.text
+                        currentOptions = RuntimePromptOptions()
+                        activePromptTask = nextConcurrent.task
+                        client.touchActivity()
+                        continue
+                    }
+
+                    turnGate.withLockedValue { $0.completed = true }
+                    watchdog.cancel()
+
+                    let finalText = state.withLockedValue { $0.accumulatedAssistantText }
+                    let noticeFailure = RuntimeNoticeFailureClassifier.classify(finalText)
+                    if let noticeFailure {
+                        await eventHub.emit(.noticeFailure(noticeFailure))
+                    }
+                    let reachedMaxTurns = Self.isMaxTurnsStopReason(result.stopReason)
+                    let stopReason = Self.mapStopReason(result.stopReason, hasFailure: noticeFailure != nil)
+                    if stopReason == .aborted || stopReason == .error {
+                        state.withLockedValue { state in
+                            if state.stopHookEnabled, state.stopHookSignal == .none {
+                                state.stopHookIdle = true
+                                state.stopHookSignal = .idle
+                            }
                         }
                     }
+                    let model = state.withLockedValue { $0.currentModel }
+                    await eventHub.emit(.turnEnd(RuntimeTurnEndInfo(
+                        stopReason: stopReason,
+                        usage: accumulatedUsage,
+                        model: model,
+                        finalText: finalText.isEmpty ? nil : finalText,
+                        failure: noticeFailure,
+                        reachedMaxTurns: reachedMaxTurns
+                    )))
+                    await eventHub.drainEvents()
+                    return
                 }
-                let model = state.withLockedValue { $0.currentModel }
-                await eventHub.emit(.turnEnd(RuntimeTurnEndInfo(
-                    stopReason: stopReason,
-                    usage: result.usage,
-                    model: model,
-                    finalText: finalText.isEmpty ? nil : finalText,
-                    failure: noticeFailure,
-                    reachedMaxTurns: reachedMaxTurns
-                )))
-                await eventHub.drainEvents()
-                return
             } catch {
                 let wasStalled = turnGate.withLockedValue { gate -> Bool in
                     gate.completed = true
@@ -797,7 +1045,8 @@ public final class ACPRuntimeSession: RuntimeSession {
                     // down the child cleanly before reading `stderrTail` or respawning.
                     await watchdog.value
                     let stderrTail = Self.formatStderrTail(client.stderrTail)
-                    let (hadToolCalls, isClosed, oldUpdates) = state.withLockedValue { state -> (Bool, Bool, Task<Void, Never>?) in
+                    let (hadToolCalls, isClosed, oldUpdates, droppedConcurrent) = state.withLockedValue {
+                        state -> (Bool, Bool, Task<Void, Never>?, [InFlightConcurrentPrompt]) in
                         let hadTools = state.turnHadToolCalls
                         let closed = state.closed
                         let t = state.updatesTask
@@ -805,12 +1054,22 @@ public final class ACPRuntimeSession: RuntimeSession {
                         if state.client === client {
                             state.client = nil
                         }
+                        state.activePromptClient = nil
                         state.activeToolCallIDs.removeAll()
                         state.completedToolCallIDs.removeAll()
+                        let concurrent = state.concurrentPrompts
+                        state.concurrentPrompts.removeAll()
                         state.lastStderrTail = stderrTail
-                        return (hadTools, closed, t)
+                        return (hadTools, closed, t, concurrent)
                     }
                     oldUpdates?.cancel()
+                    for item in droppedConcurrent {
+                        item.task.cancel()
+                    }
+                    if let latestConcurrent = droppedConcurrent.last {
+                        currentText = latestConcurrent.text
+                        currentOptions = RuntimePromptOptions()
+                    }
 
                     let stderrDetail = stderrTail.map { " (stderr: \($0))" } ?? ""
                     if !hadToolCalls && recoveriesRemaining > 0 && !isClosed {
@@ -834,7 +1093,7 @@ public final class ACPRuntimeSession: RuntimeSession {
                 // returned a cancel error, treat it as a clean abort so `executePromptLoop`
                 // proceeds to the queued takeover prompt.
                 let wasCancelledForTakeover = state.withLockedValue { state in
-                    state.cancelledTurnId == turnId || !state.takeoverQueue.isEmpty
+                    state.cancelledTurnId == activeTurnId || !state.takeoverQueue.isEmpty
                 }
                 if wasCancelledForTakeover {
                     let finalText = state.withLockedValue { $0.accumulatedAssistantText }
@@ -978,6 +1237,36 @@ public final class ACPRuntimeSession: RuntimeSession {
 
         case .raw:
             break
+        }
+    }
+
+    private static func mergeUsage(_ lhs: Usage?, _ rhs: Usage?) -> Usage? {
+        switch (lhs, rhs) {
+        case (nil, nil):
+            return nil
+        case (let a?, nil):
+            return a
+        case (nil, let b?):
+            return b
+        case (let a?, let b?):
+            return Usage(
+                input: a.input + b.input,
+                output: a.output + b.output,
+                cacheRead: a.cacheRead + b.cacheRead,
+                cacheWrite: a.cacheWrite + b.cacheWrite,
+                cacheWrite1h: a.cacheWrite1h + b.cacheWrite1h,
+                reasoning: a.reasoning + b.reasoning,
+                totalTokens: a.totalTokens + b.totalTokens,
+                cost: Cost(
+                    input: a.cost.input + b.cost.input,
+                    output: a.cost.output + b.cost.output,
+                    cacheRead: a.cost.cacheRead + b.cost.cacheRead,
+                    cacheWrite: a.cost.cacheWrite + b.cost.cacheWrite,
+                    total: a.cost.total + b.cost.total,
+                    billed: b.cost.billed ?? a.cost.billed
+                ),
+                speed: b.speed ?? a.speed
+            )
         }
     }
 

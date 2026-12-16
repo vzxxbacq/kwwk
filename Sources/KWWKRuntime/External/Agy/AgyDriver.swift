@@ -61,6 +61,14 @@ public struct AgyDriverConfig: Sendable {
     /// instead of hanging indefinitely on a browser sign-in callback.
     public var allowInteractiveBrowserAuth: Bool
 
+    /// Strategy used when `steer(_:)` is called during an active `agy acp` turn.
+    ///
+    /// Defaults to `.concurrentPrompt`, which sends a concurrent `session/prompt`
+    /// directly without `session/cancel` so `agy acp` cleanly supersedes the
+    /// earlier prompt lease while keeping running background/foreground tasks
+    /// and subagents alive.
+    public var steerStrategy: ACPSteerStrategy
+
     public init(
         binary: String = "agy",
         appDataDir: String? = nil,
@@ -77,7 +85,8 @@ public struct AgyDriverConfig: Sendable {
         dangerouslySkipPermissions: Bool? = nil,
         logFilePath: String? = nil,
         connectTimeoutMs: Int = 30_000,
-        allowInteractiveBrowserAuth: Bool = false
+        allowInteractiveBrowserAuth: Bool = false,
+        steerStrategy: ACPSteerStrategy = .concurrentPrompt
     ) {
         self.binary = binary
         self.appDataDir = appDataDir
@@ -95,6 +104,7 @@ public struct AgyDriverConfig: Sendable {
         self.logFilePath = logFilePath
         self.connectTimeoutMs = max(100, connectTimeoutMs)
         self.allowInteractiveBrowserAuth = allowInteractiveBrowserAuth
+        self.steerStrategy = steerStrategy
     }
 }
 
@@ -389,6 +399,7 @@ public final class AgyDriver: RuntimeDriver {
             connectTimeoutMs: driverConfig.connectTimeoutMs,
             defaultStallTimeoutMs: driverConfig.defaultStallTimeoutMs,
             maxStallRecoveries: driverConfig.maxStallRecoveries,
+            steerStrategy: driverConfig.steerStrategy,
             filterBuiltinCodingTools: true,
             mcpServerName: "host",
             permissionHandler: driverConfig.permissionHandler,
