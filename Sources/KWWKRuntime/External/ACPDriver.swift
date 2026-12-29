@@ -491,11 +491,35 @@ public final class ACPRuntimeSession: RuntimeSession {
 
             let desiredModel = state.withLockedValue { $0.currentModel }
             if !desiredModel.isEmpty, sessionInfo.model != desiredModel {
-                _ = try await client.setModel(
-                    sessionId: sessionInfo.sessionId,
-                    modelId: desiredModel,
-                    timeoutMs: connectTimeoutMs
-                )
+                do {
+                    _ = try await client.setModel(
+                        sessionId: sessionInfo.sessionId,
+                        modelId: desiredModel,
+                        timeoutMs: connectTimeoutMs
+                    )
+                } catch {
+                    if error is CancellationError { throw error }
+                    var rawStderr = client.stderrTail
+                    if rawStderr.isEmpty {
+                        try? await Task.sleep(nanoseconds: 15_000_000)
+                        rawStderr = client.stderrTail
+                    }
+                    let stderrTail = Self.formatStderrTail(rawStderr)
+                    if let stderrTail {
+                        state.withLockedValue { $0.lastStderrTail = stderrTail }
+                    }
+                    if case RuntimeError.protocolError(let message) = error {
+                        var enriched = message
+                        if sessionInfo.availableModelIds == [] {
+                            enriched += " (session reported 0 available models)"
+                        }
+                        if let stderrTail, !stderrTail.isEmpty, !enriched.contains(stderrTail) {
+                            enriched += " (stderr: \(stderrTail))"
+                        }
+                        throw RuntimeError.protocolError(enriched)
+                    }
+                    throw error
+                }
             }
 
             if let desiredMode = driverConfig.defaultSessionMode?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -537,6 +561,9 @@ public final class ACPRuntimeSession: RuntimeSession {
                 throw RuntimeError.sessionClosed
             }
         } catch {
+            if let stderrTail = Self.formatStderrTail(client.stderrTail) {
+                state.withLockedValue { $0.lastStderrTail = stderrTail }
+            }
             await client.close()
             throw error
         }

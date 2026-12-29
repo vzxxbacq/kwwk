@@ -3809,6 +3809,248 @@ struct ExternalRuntimeTests {
         ))
         #expect(exitOutcome == .selected(optionId: "allow_plan"))
     }
+
+    // MARK: - ACP Error Detail & Connect-Phase Model Diagnostics
+
+    @Test("ACPClient.mapRPCError preserves rpcError.data detail on non-auth errors without duplicating message")
+    func acpMapRPCErrorPreservesNonAuthDataDetail() {
+        let objectDetail = ACPClient.mapRPCError(
+            JSONRPCErrorObject(
+                code: JSONRPCErrorObject.invalidParams,
+                message: "Invalid params",
+                data: .object(["details": .string("Unknown model ID: custom-model")])
+            ),
+            method: "session/set_model"
+        )
+        #expect(objectDetail == .protocolError("ACP error -32602: Invalid params: Unknown model ID: custom-model"))
+
+        let stringDetail = ACPClient.mapRPCError(
+            JSONRPCErrorObject(
+                code: JSONRPCErrorObject.invalidParams,
+                message: "Invalid params",
+                data: .string("Model catalog unavailable")
+            ),
+            method: "session/set_model"
+        )
+        #expect(stringDetail == .protocolError("ACP error -32602: Invalid params: Model catalog unavailable"))
+
+        let duplicateDetail = ACPClient.mapRPCError(
+            JSONRPCErrorObject(
+                code: JSONRPCErrorObject.invalidParams,
+                message: "Invalid params: unknown model id: custom-model",
+                data: .object(["details": .string("Unknown model ID: custom-model")])
+            ),
+            method: "session/set_model"
+        )
+        #expect(duplicateDetail == .protocolError("ACP error -32602: Invalid params: unknown model id: custom-model"))
+
+        let emptyMessageWithDetail = ACPClient.mapRPCError(
+            JSONRPCErrorObject(
+                code: JSONRPCErrorObject.invalidParams,
+                message: "",
+                data: .object(["detail": .string("Rejected model")])
+            ),
+            method: "session/set_model"
+        )
+        #expect(emptyMessageWithDetail == .protocolError("ACP error -32602: Rejected model"))
+
+        let noData = ACPClient.mapRPCError(
+            JSONRPCErrorObject(code: JSONRPCErrorObject.methodNotFound, message: "Method not found"),
+            method: "session/set_model"
+        )
+        #expect(noData == .protocolError("ACP error -32601: Method not found"))
+
+        let secretAndLong = ACPClient.mapRPCError(
+            JSONRPCErrorObject(
+                code: JSONRPCErrorObject.invalidParams,
+                message: "Invalid params",
+                data: .object([
+                    "details": .string(
+                        #"Bearer secret_rpc_tok_999 access_token="tok_quoted_88" {\"api_key\":\"esc_key_77\"} trailing-ok "#
+                            + String(repeating: "z", count: 1200)
+                    ),
+                ])
+            ),
+            method: "session/set_model"
+        )
+        if case .protocolError(let msg) = secretAndLong {
+            #expect(!msg.contains("secret_rpc_tok_999"))
+            #expect(!msg.contains("tok_quoted_88"))
+            #expect(!msg.contains("esc_key_77"))
+            #expect(msg.contains("trailing-ok"))
+            #expect(msg.contains("[redacted]"))
+            #expect(msg.hasSuffix("..."))
+            #expect(msg.count <= "ACP error -32602: ".count + 1_000)
+        } else {
+            Issue.record("Expected protocolError, got \(secretAndLong)")
+        }
+    }
+
+    @Test("ACPClient.parseSessionInfo distinguishes empty availableModels, non-empty models, and omitted models")
+    func acpParseSessionInfoAvailableModelIds() throws {
+        let emptyModels = try ACPClient.parseSessionInfo(.object([
+            "sessionId": .string("s-empty"),
+            "models": .object([
+                "availableModels": .array([]),
+            ]),
+        ]))
+        #expect(emptyModels.sessionId == "s-empty")
+        #expect(emptyModels.model == nil)
+        #expect(emptyModels.availableModelIds == [])
+
+        let populated = try ACPClient.parseSessionInfo(.object([
+            "sessionId": .string("s-pop"),
+            "models": .object([
+                "currentModelId": .string("model-alpha"),
+                "availableModels": .array([
+                    .object(["modelId": .string("model-alpha"), "name": .string("Alpha")]),
+                    .object(["id": .string("model-beta"), "name": .string("Beta")]),
+                    .object(["modelId": .string(""), "id": .string("model-gamma")]),
+                    .object(["modelId": .string("   ")]),
+                ]),
+            ]),
+        ]))
+        #expect(populated.model == "model-alpha")
+        #expect(populated.availableModelIds == ["model-alpha", "model-beta", "model-gamma"])
+
+        let omitted = try ACPClient.parseSessionInfo(.object([
+            "sessionId": .string("s-omitted"),
+            "modelId": .string("model-default"),
+        ]))
+        #expect(omitted.model == "model-default")
+        #expect(omitted.availableModelIds == nil)
+
+        let fallbackOmitted = ACPClient.parseSessionInfoOrFallback(
+            .object([
+                "models": .object(["currentModelId": .string("model-default")]),
+            ]),
+            fallbackSessionId: "s-fallback"
+        )
+        #expect(fallbackOmitted.sessionId == "s-fallback")
+        #expect(fallbackOmitted.model == "model-default")
+        #expect(fallbackOmitted.availableModelIds == nil)
+
+        let fallbackEmpty = ACPClient.parseSessionInfoOrFallback(
+            .object([
+                "models": .object(["availableModels": .array([])]),
+            ]),
+            fallbackSessionId: "s-fallback-empty"
+        )
+        #expect(fallbackEmpty.sessionId == "s-fallback-empty")
+        #expect(fallbackEmpty.availableModelIds == [])
+
+        let stringArray = try ACPClient.parseSessionInfo(.object([
+            "sessionId": .string("s-str"),
+            "models": .object([
+                "availableModels": .array([.string("model-str-1"), .string("   "), .string("model-str-2")]),
+            ]),
+        ]))
+        #expect(stringArray.availableModelIds == ["model-str-1", "model-str-2"])
+
+        let unrecognizedNonEmpty = try ACPClient.parseSessionInfo(.object([
+            "sessionId": .string("s-unknown-shape"),
+            "models": .object([
+                "availableModels": .array([.object(["displayName": .string("Opaque Model")])]),
+            ]),
+        ]))
+        #expect(unrecognizedNonEmpty.availableModelIds == nil)
+    }
+
+    @Test("ACPDriver connect-phase set_model failure preserves data.details, empty availableModels hint, and redacted stderr tail")
+    func acpConnectSetModelFailureDiagnostics() async throws {
+        guard let python = Self.pythonPath else { return }
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("kwwk-acp-model-diag-\(UUID().uuidString.lowercased())", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let fakeScript = """
+        #!\(python)
+        import json, sys
+
+        def send(obj):
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            msg = json.loads(line)
+            method = msg.get("method")
+            mid = msg.get("id")
+            if method == "initialize":
+                send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+            elif method == "session/new":
+                sys.stderr.write("ERR_MODEL_CATALOG: failed to load model list Authorization: Bearer secret_connect_tok_98765\\n")
+                sys.stderr.flush()
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "result": {
+                        "sessionId": "s-diag-1",
+                        "models": {"availableModels": []},
+                    },
+                })
+            elif method == "session/set_model":
+                send({
+                    "jsonrpc": "2.0",
+                    "id": mid,
+                    "error": {
+                        "code": -32602,
+                        "message": "Invalid params",
+                        "data": {"details": "Unknown model ID: requested-model-x"},
+                    },
+                })
+        """
+        let fakeBin = try writeExecutableScript(fakeScript, name: "fake-acp-model-diag", in: tmp)
+        let driverConfig = ACPDriverConfig(
+            runtimeId: RuntimeIdentifier(rawValue: "fake-acp"),
+            command: fakeBin.path
+        )
+        let sessionConfig = RuntimeSessionConfig(
+            cwd: tmp.path,
+            model: "requested-model-x"
+        )
+
+        // 1. ACPDriver.openSession throws .protocolError with data.details, empty model catalog hint, and redacted stderr tail.
+        let driver = ACPDriver(config: driverConfig)
+        do {
+            _ = try await driver.openSession(sessionConfig)
+            Issue.record("Expected openSession to throw RuntimeError.protocolError")
+        } catch let error as RuntimeError {
+            if case .protocolError(let message) = error {
+                #expect(message.contains("ACP error -32602"))
+                #expect(message.contains("Unknown model ID: requested-model-x"))
+                #expect(message.contains("0 available models"))
+                #expect(message.contains("(stderr:"))
+                #expect(message.contains("ERR_MODEL_CATALOG: failed to load model list"))
+                #expect(message.contains("[redacted]"))
+                #expect(!message.contains("secret_connect_tok_98765"))
+            } else {
+                Issue.record("Expected RuntimeError.protocolError, got \(error)")
+            }
+        }
+
+        // 2. Direct ACPRuntimeSession.connect() also records the redacted stderr tail on `lastStderrTail`.
+        let session = ACPRuntimeSession(
+            driverConfig: driverConfig,
+            sessionConfig: sessionConfig,
+            resumeSessionId: nil
+        )
+        do {
+            try await session.connect()
+            Issue.record("Expected connect() to throw RuntimeError.protocolError")
+        } catch let error as RuntimeError {
+            if case .protocolError = error {} else {
+                Issue.record("Expected RuntimeError.protocolError, got \(error)")
+            }
+        }
+        let capturedTail = try #require(session.lastStderrTail)
+        #expect(capturedTail.contains("ERR_MODEL_CATALOG: failed to load model list"))
+        #expect(capturedTail.contains("[redacted]"))
+        #expect(!capturedTail.contains("secret_connect_tok_98765"))
+    }
 }
 
 #endif
