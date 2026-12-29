@@ -3,7 +3,7 @@ import Foundation
 import KWWKAgent
 import KWWKAI
 import KWWKMCP
-import KWWKRuntime
+@testable import KWWKRuntime
 import NIOConcurrencyHelpers
 import Testing
 #if canImport(Darwin)
@@ -3866,7 +3866,11 @@ struct ExternalRuntimeTests {
                 message: "Invalid params",
                 data: .object([
                     "details": .string(
-                        #"Bearer secret_rpc_tok_999 access_token="tok_quoted_88" {\"api_key\":\"esc_key_77\"} trailing-ok "#
+                        #"Bearer secret_rpc_tok_999 Authorization: Basic dXNlcjpwYXNz x-goog-api-key: goog_hdr_secret "#
+                            + #"access_token="tok_quoted_88" {\"api_key\":\"esc_key_77\",\"client_secret\":\"cs_99\",\"password\":\"pw_88\"} "#
+                            + "ya29.bare_oauth_tok 1//bare_refresh_tok AIzaSyDummyGoogleApiKey1234567890123456 "
+                            + "sk-proj-secretKey123456789012345 ghp_1234567890abcdefghij "
+                            + "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sigSecretPayload99 trailing-ok "
                             + String(repeating: "z", count: 1200)
                     ),
                 ])
@@ -3874,9 +3878,14 @@ struct ExternalRuntimeTests {
             method: "session/set_model"
         )
         if case .protocolError(let msg) = secretAndLong {
-            #expect(!msg.contains("secret_rpc_tok_999"))
-            #expect(!msg.contains("tok_quoted_88"))
-            #expect(!msg.contains("esc_key_77"))
+            for leaked in [
+                "secret_rpc_tok_999", "dXNlcjpwYXNz", "goog_hdr_secret",
+                "tok_quoted_88", "esc_key_77", "cs_99", "pw_88",
+                "bare_oauth_tok", "bare_refresh_tok", "AIzaSyDummyGoogleApiKey1234567890123456",
+                "sk-proj-secretKey123456789012345", "ghp_1234567890abcdefghij", "sigSecretPayload99",
+            ] {
+                #expect(!msg.contains(leaked), "Leaked secret: \(leaked)")
+            }
             #expect(msg.contains("trailing-ok"))
             #expect(msg.contains("[redacted]"))
             #expect(msg.hasSuffix("..."))
@@ -3886,77 +3895,35 @@ struct ExternalRuntimeTests {
         }
     }
 
-    @Test("ACPClient.parseSessionInfo distinguishes empty availableModels, non-empty models, and omitted models")
-    func acpParseSessionInfoAvailableModelIds() throws {
-        let emptyModels = try ACPClient.parseSessionInfo(.object([
+    @Test("ACPRuntimeSession.hasExplicitEmptyAvailableModels detects explicit empty array only")
+    func acpHasExplicitEmptyAvailableModels() {
+        #expect(ACPRuntimeSession.hasExplicitEmptyAvailableModels(.object([
             "sessionId": .string("s-empty"),
+            "models": .object(["availableModels": .array([])]),
+        ])))
+        #expect(!ACPRuntimeSession.hasExplicitEmptyAvailableModels(.object([
+            "sessionId": .string("s-objects"),
             "models": .object([
-                "availableModels": .array([]),
+                "availableModels": .array([.object(["modelId": .string("model-alpha")])]),
             ]),
-        ]))
-        #expect(emptyModels.sessionId == "s-empty")
-        #expect(emptyModels.model == nil)
-        #expect(emptyModels.availableModelIds == [])
-
-        let populated = try ACPClient.parseSessionInfo(.object([
-            "sessionId": .string("s-pop"),
-            "models": .object([
-                "currentModelId": .string("model-alpha"),
-                "availableModels": .array([
-                    .object(["modelId": .string("model-alpha"), "name": .string("Alpha")]),
-                    .object(["id": .string("model-beta"), "name": .string("Beta")]),
-                    .object(["modelId": .string(""), "id": .string("model-gamma")]),
-                    .object(["modelId": .string("   ")]),
-                ]),
-            ]),
-        ]))
-        #expect(populated.model == "model-alpha")
-        #expect(populated.availableModelIds == ["model-alpha", "model-beta", "model-gamma"])
-
-        let omitted = try ACPClient.parseSessionInfo(.object([
-            "sessionId": .string("s-omitted"),
-            "modelId": .string("model-default"),
-        ]))
-        #expect(omitted.model == "model-default")
-        #expect(omitted.availableModelIds == nil)
-
-        let fallbackOmitted = ACPClient.parseSessionInfoOrFallback(
-            .object([
-                "models": .object(["currentModelId": .string("model-default")]),
-            ]),
-            fallbackSessionId: "s-fallback"
-        )
-        #expect(fallbackOmitted.sessionId == "s-fallback")
-        #expect(fallbackOmitted.model == "model-default")
-        #expect(fallbackOmitted.availableModelIds == nil)
-
-        let fallbackEmpty = ACPClient.parseSessionInfoOrFallback(
-            .object([
-                "models": .object(["availableModels": .array([])]),
-            ]),
-            fallbackSessionId: "s-fallback-empty"
-        )
-        #expect(fallbackEmpty.sessionId == "s-fallback-empty")
-        #expect(fallbackEmpty.availableModelIds == [])
-
-        let stringArray = try ACPClient.parseSessionInfo(.object([
-            "sessionId": .string("s-str"),
-            "models": .object([
-                "availableModels": .array([.string("model-str-1"), .string("   "), .string("model-str-2")]),
-            ]),
-        ]))
-        #expect(stringArray.availableModelIds == ["model-str-1", "model-str-2"])
-
-        let unrecognizedNonEmpty = try ACPClient.parseSessionInfo(.object([
-            "sessionId": .string("s-unknown-shape"),
+        ])))
+        #expect(!ACPRuntimeSession.hasExplicitEmptyAvailableModels(.object([
+            "sessionId": .string("s-strings"),
+            "models": .object(["availableModels": .array([.string("model-alpha")])]),
+        ])))
+        #expect(!ACPRuntimeSession.hasExplicitEmptyAvailableModels(.object([
+            "sessionId": .string("s-opaque"),
             "models": .object([
                 "availableModels": .array([.object(["displayName": .string("Opaque Model")])]),
             ]),
-        ]))
-        #expect(unrecognizedNonEmpty.availableModelIds == nil)
+        ])))
+        #expect(!ACPRuntimeSession.hasExplicitEmptyAvailableModels(.object([
+            "sessionId": .string("s-omitted"),
+            "modelId": .string("model-default"),
+        ])))
     }
 
-    @Test("ACPDriver connect-phase set_model failure preserves data.details, empty availableModels hint, and redacted stderr tail")
+    @Test("ACPDriver connect-phase set_model failure preserves data.details and empty availableModels hint without mixing stderr into protocolError")
     func acpConnectSetModelFailureDiagnostics() async throws {
         guard let python = Self.pythonPath else { return }
         let tmp = FileManager.default.temporaryDirectory
@@ -3982,7 +3949,7 @@ struct ExternalRuntimeTests {
             if method == "initialize":
                 send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
             elif method == "session/new":
-                sys.stderr.write("ERR_MODEL_CATALOG: failed to load model list Authorization: Bearer secret_connect_tok_98765\\n")
+                sys.stderr.write("ERR_MODEL_CATALOG: invalid_grant authentication required Authorization: Bearer secret_connect_tok_98765\\n")
                 sys.stderr.flush()
                 send({
                     "jsonrpc": "2.0",
@@ -4013,7 +3980,8 @@ struct ExternalRuntimeTests {
             model: "requested-model-x"
         )
 
-        // 1. ACPDriver.openSession throws .protocolError with data.details, empty model catalog hint, and redacted stderr tail.
+        // 1. ACPDriver.openSession throws .protocolError with data.details and empty model catalog hint,
+        //    without embedding stderr (so stale auth strings in stderr cannot pollute error classification).
         let driver = ACPDriver(config: driverConfig)
         do {
             _ = try await driver.openSession(sessionConfig)
@@ -4023,16 +3991,17 @@ struct ExternalRuntimeTests {
                 #expect(message.contains("ACP error -32602"))
                 #expect(message.contains("Unknown model ID: requested-model-x"))
                 #expect(message.contains("0 available models"))
-                #expect(message.contains("(stderr:"))
-                #expect(message.contains("ERR_MODEL_CATALOG: failed to load model list"))
-                #expect(message.contains("[redacted]"))
+                #expect(!message.contains("(stderr:"))
+                #expect(!message.contains("ERR_MODEL_CATALOG"))
+                #expect(!message.contains("invalid_grant"))
+                #expect(!message.contains("authentication required"))
                 #expect(!message.contains("secret_connect_tok_98765"))
             } else {
                 Issue.record("Expected RuntimeError.protocolError, got \(error)")
             }
         }
 
-        // 2. Direct ACPRuntimeSession.connect() also records the redacted stderr tail on `lastStderrTail`.
+        // 2. Direct ACPRuntimeSession.connect() still records the redacted stderr tail on `lastStderrTail`.
         let session = ACPRuntimeSession(
             driverConfig: driverConfig,
             sessionConfig: sessionConfig,
@@ -4047,7 +4016,7 @@ struct ExternalRuntimeTests {
             }
         }
         let capturedTail = try #require(session.lastStderrTail)
-        #expect(capturedTail.contains("ERR_MODEL_CATALOG: failed to load model list"))
+        #expect(capturedTail.contains("ERR_MODEL_CATALOG:"))
         #expect(capturedTail.contains("[redacted]"))
         #expect(!capturedTail.contains("secret_connect_tok_98765"))
     }

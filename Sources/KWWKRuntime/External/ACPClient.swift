@@ -68,10 +68,6 @@ public struct ACPSessionInfo: Sendable, Hashable {
     public var model: String?
     public var currentModeId: String?
     public var availableModeIds: [String]
-    /// Model IDs advertised under `models.availableModels`, or `nil` when the
-    /// response omitted that field. An empty array `[]` indicates the server
-    /// explicitly reported zero available models.
-    public var availableModelIds: [String]?
     public var raw: JSONValue
 
     public init(
@@ -79,14 +75,12 @@ public struct ACPSessionInfo: Sendable, Hashable {
         model: String? = nil,
         currentModeId: String? = nil,
         availableModeIds: [String] = [],
-        availableModelIds: [String]? = nil,
         raw: JSONValue = .object([:])
     ) {
         self.sessionId = sessionId
         self.model = model
         self.currentModeId = currentModeId
         self.availableModeIds = availableModeIds
-        self.availableModelIds = availableModelIds
         self.raw = raw
     }
 }
@@ -410,7 +404,7 @@ public final class ACPClient: Sendable {
             params: .object(params),
             timeoutMs: resolveBoundedTimeout(timeoutMs)
         )
-        return try Self.parseSessionInfo(result)
+        return try parseSessionInfo(result)
     }
 
     public func loadSession(
@@ -431,7 +425,7 @@ public final class ACPClient: Sendable {
             params: .object(params),
             timeoutMs: resolveBoundedTimeout(timeoutMs)
         )
-        return Self.parseSessionInfoOrFallback(result, fallbackSessionId: sessionId)
+        return parseSessionInfoOrFallback(result, fallbackSessionId: sessionId)
     }
 
     public func resumeSession(
@@ -452,7 +446,7 @@ public final class ACPClient: Sendable {
             params: .object(params),
             timeoutMs: resolveBoundedTimeout(timeoutMs)
         )
-        return Self.parseSessionInfoOrFallback(result, fallbackSessionId: sessionId)
+        return parseSessionInfoOrFallback(result, fallbackSessionId: sessionId)
     }
 
     @discardableResult
@@ -707,6 +701,73 @@ public final class ACPClient: Sendable {
 
     // MARK: - Payload parsing
 
+    private func parseSessionInfo(_ result: JSONValue) throws -> ACPSessionInfo {
+        guard case .string(let sessionId)? = result["sessionId"], !sessionId.isEmpty else {
+            throw RuntimeError.protocolError("ACP session response missing 'sessionId'")
+        }
+        let model: String?
+        if case .string(let m)? = result["modelId"] {
+            model = m
+        } else if case .string(let m)? = result["models"]?["currentModelId"] {
+            model = m
+        } else {
+            model = nil
+        }
+        let (currentModeId, availableModeIds) = Self.parseSessionModes(result)
+        return ACPSessionInfo(
+            sessionId: sessionId,
+            model: model,
+            currentModeId: currentModeId,
+            availableModeIds: availableModeIds,
+            raw: result
+        )
+    }
+
+    private func parseSessionInfoOrFallback(_ result: JSONValue, fallbackSessionId: String) -> ACPSessionInfo {
+        let sessionId: String
+        if case .string(let id)? = result["sessionId"], !id.isEmpty {
+            sessionId = id
+        } else {
+            sessionId = fallbackSessionId
+        }
+        let model: String?
+        if case .string(let m)? = result["modelId"] {
+            model = m
+        } else if case .string(let m)? = result["models"]?["currentModelId"] {
+            model = m
+        } else {
+            model = nil
+        }
+        let (currentModeId, availableModeIds) = Self.parseSessionModes(result)
+        return ACPSessionInfo(
+            sessionId: sessionId,
+            model: model,
+            currentModeId: currentModeId,
+            availableModeIds: availableModeIds,
+            raw: result
+        )
+    }
+
+    private static func parseSessionModes(_ result: JSONValue) -> (currentModeId: String?, availableModeIds: [String]) {
+        guard case .object(let modes)? = result["modes"] else {
+            return (nil, [])
+        }
+        let currentModeId: String? = if case .string(let id)? = modes["currentModeId"], !id.isEmpty {
+            id
+        } else {
+            nil
+        }
+        var available: [String] = []
+        if case .array(let items)? = modes["availableModes"] {
+            for item in items {
+                if case .string(let id)? = item["id"], !id.isEmpty {
+                    available.append(id)
+                }
+            }
+        }
+        return (currentModeId, available)
+    }
+
     private func parsePromptResult(_ result: JSONValue) -> ACPPromptResult {
         let stopReason: String
         if case .string(let reason)? = result["stopReason"] {
@@ -879,120 +940,6 @@ public final class ACPClient: Sendable {
     }
 
     #endif
-
-    // MARK: - Platform-independent ACP session parsing
-
-    /// Parse an ACP `session/new` response payload into `ACPSessionInfo`.
-    public static func parseSessionInfo(_ result: JSONValue) throws -> ACPSessionInfo {
-        guard case .string(let sessionId)? = result["sessionId"], !sessionId.isEmpty else {
-            throw RuntimeError.protocolError("ACP session response missing 'sessionId'")
-        }
-        let model: String?
-        if case .string(let m)? = result["modelId"] {
-            model = m
-        } else if case .string(let m)? = result["models"]?["currentModelId"] {
-            model = m
-        } else {
-            model = nil
-        }
-        let (currentModeId, availableModeIds) = parseSessionModes(result)
-        let availableModelIds = parseAvailableModelIds(result)
-        return ACPSessionInfo(
-            sessionId: sessionId,
-            model: model,
-            currentModeId: currentModeId,
-            availableModeIds: availableModeIds,
-            availableModelIds: availableModelIds,
-            raw: result
-        )
-    }
-
-    /// Parse an ACP `session/load` or `session/resume` response payload into
-    /// `ACPSessionInfo`, falling back to `fallbackSessionId` when `sessionId` is omitted.
-    public static func parseSessionInfoOrFallback(
-        _ result: JSONValue,
-        fallbackSessionId: String
-    ) -> ACPSessionInfo {
-        let sessionId: String
-        if case .string(let id)? = result["sessionId"], !id.isEmpty {
-            sessionId = id
-        } else {
-            sessionId = fallbackSessionId
-        }
-        let model: String?
-        if case .string(let m)? = result["modelId"] {
-            model = m
-        } else if case .string(let m)? = result["models"]?["currentModelId"] {
-            model = m
-        } else {
-            model = nil
-        }
-        let (currentModeId, availableModeIds) = parseSessionModes(result)
-        let availableModelIds = parseAvailableModelIds(result)
-        return ACPSessionInfo(
-            sessionId: sessionId,
-            model: model,
-            currentModeId: currentModeId,
-            availableModeIds: availableModeIds,
-            availableModelIds: availableModelIds,
-            raw: result
-        )
-    }
-
-    private static func parseSessionModes(_ result: JSONValue) -> (currentModeId: String?, availableModeIds: [String]) {
-        guard case .object(let modes)? = result["modes"] else {
-            return (nil, [])
-        }
-        let currentModeId: String? = if case .string(let id)? = modes["currentModeId"], !id.isEmpty {
-            id
-        } else {
-            nil
-        }
-        var available: [String] = []
-        if case .array(let items)? = modes["availableModes"] {
-            for item in items {
-                if case .string(let id)? = item["id"], !id.isEmpty {
-                    available.append(id)
-                }
-            }
-        }
-        return (currentModeId, available)
-    }
-
-    private static func parseAvailableModelIds(_ result: JSONValue) -> [String]? {
-        guard case .object(let models)? = result["models"],
-              case .array(let items)? = models["availableModels"] else {
-            return nil
-        }
-        if items.isEmpty {
-            return []
-        }
-        var ids: [String] = []
-        ids.reserveCapacity(items.count)
-        for item in items {
-            if case .string(let raw) = item {
-                let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !id.isEmpty {
-                    ids.append(id)
-                }
-                continue
-            }
-            if case .string(let raw)? = item["modelId"] {
-                let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !id.isEmpty {
-                    ids.append(id)
-                    continue
-                }
-            }
-            if case .string(let raw)? = item["id"] {
-                let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !id.isEmpty {
-                    ids.append(id)
-                }
-            }
-        }
-        return ids.isEmpty ? nil : ids
-    }
 
     // MARK: - Platform-independent ACP session update parsing
 
@@ -1203,20 +1150,8 @@ public final class ACPClient: Sendable {
 
     private static let maxRPCErrorDetailLength = 1_000
 
-    private static let rpcErrorRedactionRules: [(String, String)] = [
-        (#"(?i)\bbearer\s+[A-Za-z0-9._~+/-]+=*"#, "[redacted]"),
-        (#"(?i)"(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|x-api-key)"\s*:\s*"(?:\\.|[^"\\\r\n])*(?:"|$)"#, "[redacted]"),
-        (#"(?i)\\"(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|x-api-key)\\"\s*:\s*\\"(?:[^"\\\r\n]|\\(?!"))*(?:\\"|$)"#, "[redacted]"),
-        (#"(?i)\b(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|x-api-key)\s*=\s*(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s&"',;)}]+)"#, "[redacted]"),
-        (#"(?i)\b(?:authorization|x-api-key)\s*:\s*(?:(?:bearer|basic|token)\s+)?[^\s,;"'\r\n]+"#, "[redacted]"),
-        (#"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"#, "[redacted]"),
-    ]
-
     private static func sanitizeRPCErrorDetail(_ text: String) -> String {
-        var sanitized = text
-        for (pattern, replacement) in rpcErrorRedactionRules {
-            sanitized = sanitized.replacingOccurrences(of: pattern, with: replacement, options: .regularExpression)
-        }
+        let sanitized = ACPCredentialRedaction.redact(text)
         guard sanitized.count > maxRPCErrorDetailLength else { return sanitized }
         return String(sanitized.prefix(maxRPCErrorDetailLength - 3)) + "..."
     }
@@ -1294,5 +1229,49 @@ private extension JSONValue {
         encoder.outputFormatting = [.withoutEscapingSlashes, .sortedKeys]
         guard let data = try? encoder.encode(self) else { return "null" }
         return String(decoding: data, as: UTF8.self)
+    }
+}
+
+/// Shared credential redaction for ACP RPC error details and subprocess stderr tails.
+internal enum ACPCredentialRedaction {
+    private static let rules: [(regex: NSRegularExpression, template: String)] = [
+        // HTTP Bearer tokens (including OAuth access tokens, loopback MCP bearer tokens, and URL-encoded tokens).
+        (#"(?i)\b(bearer\s+)[A-Za-z0-9._~+/%-]+=*"#, "$1[redacted]"),
+        // HTTP Basic authorization headers.
+        (#"(?i)\b(authorization\s*:\s*basic\s+)[A-Za-z0-9._~+/%-]+=*"#, "$1[redacted]"),
+        // Colon-separated API key HTTP headers (x-api-key, x-goog-api-key).
+        (#"(?i)\b((?:x-goog-api-key|x-api-key)\s*:\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s,'"\],)};]+)"#, "$1[redacted]"),
+        // Escaped JSON credential fields (\"api_key\":\"...\", \"access_token\":\"...\", etc.).
+        (#"(?i)(\\"(?:authorization|x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|secret|password)\\"\s*:\s*\\")(?:\\\\\\"|\\\\|(?!\\")[^"\n])*(\\"|(?=["\n])|$)"#, "$1[redacted]$2"),
+        // JSON credential fields ("authorization", "api_key", "access_token", "refresh_token", etc.).
+        (#"(?i)("(?:authorization|x[_-]?api[_-]?key|x[_-]?goog[_-]?api[_-]?key|api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|token|secret|password)"\s*:\s*")([^"\\]*(?:\\.[^"\\]*)*)("|$)"#, "$1[redacted]$3"),
+        // Query parameters and environment variable assignments for keys/tokens.
+        (#"(?i)((?:^|[?&;\s,(\[{])(?:[A-Za-z0-9_.-]*[_.-])?(?:api[_-]?key|access[_-]?token|refresh[_-]?token|id[_-]?token|client[_-]?secret|key|token)\s*=\s*)(?:"[^"\n]*"|'[^'\n]*'|[^\s&'"\],)};]+)"#, "$1[redacted]"),
+        // Google OAuth access tokens (ya29.<token>).
+        (#"(?<![A-Za-z0-9])ya29\.[A-Za-z0-9._-]+"#, "[redacted]"),
+        // Google OAuth refresh tokens (1//<token>).
+        (#"(?<![A-Za-z0-9._-])1//[A-Za-z0-9._-]+"#, "[redacted]"),
+        // Bare Google API keys (AIza...).
+        (#"(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35,}"#, "[redacted]"),
+        // Bare sk- API keys (OpenAI, Anthropic, etc.).
+        (#"(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{20,}"#, "[redacted]"),
+        // Bare GitHub personal access tokens (ghp_..., github_pat_...).
+        (#"(?<![A-Za-z0-9_-])(?:ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"#, "[redacted]"),
+        // Bare JWT tokens (eyJ<header>.<payload>.<signature>).
+        (#"(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"#, "[redacted]"),
+    ].compactMap { pattern, template in
+        guard let regex = try? NSRegularExpression(pattern: pattern) else { return nil }
+        return (regex, template)
+    }
+
+    static func redact(_ text: String) -> String {
+        rules.reduce(text) { current, rule in
+            let range = NSRange(current.startIndex..<current.endIndex, in: current)
+            return rule.regex.stringByReplacingMatches(
+                in: current,
+                range: range,
+                withTemplate: rule.template
+            )
+        }
     }
 }
