@@ -59,9 +59,20 @@ public struct NormalizedImage: Sendable, Hashable {
     }
 }
 
+public enum ImageDetail: String, Sendable, CaseIterable, Hashable {
+    /// Routine inspection resolution (up to 1024 px long edge).
+    case standard
+    /// High-resolution inspection (up to 1568 px long edge) for small text or fine pixel details.
+    case high
+}
+
 public enum ImageNormalizer {
     public static func normalize(_ data: Data) throws -> NormalizedImage {
         try normalize(data, options: .default())
+    }
+
+    public static func normalize(_ data: Data, detail: ImageDetail) throws -> NormalizedImage {
+        try normalize(data, options: .for(detail))
     }
 
     static func normalize(
@@ -411,16 +422,34 @@ struct ImageNormalizationOptions: Sendable {
     let minimumFallbackDimension: Int
 
     static func `default`() -> ImageNormalizationOptions {
-        ImageNormalizationOptions(
-            maximumWidth: 1568,
-            maximumHeight: 1568,
-            minimumDimension: 200,
-            maximumBytes: 500 * 1024,
-            initialQuality: 80,
-            qualitySteps: [70, 60, 50, 40],
-            scaleSteps: [1.0, 0.75, 0.5, 0.35, 0.25],
-            minimumFallbackDimension: 100
-        )
+        .for(.high)
+    }
+
+    static func `for`(_ detail: ImageDetail) -> ImageNormalizationOptions {
+        switch detail {
+        case .standard:
+            return ImageNormalizationOptions(
+                maximumWidth: 1024,
+                maximumHeight: 1024,
+                minimumDimension: 200,
+                maximumBytes: 500 * 1024,
+                initialQuality: 80,
+                qualitySteps: [70, 60, 50, 40],
+                scaleSteps: [1.0, 0.75, 0.5, 0.35, 0.25],
+                minimumFallbackDimension: 100
+            )
+        case .high:
+            return ImageNormalizationOptions(
+                maximumWidth: 1568,
+                maximumHeight: 1568,
+                minimumDimension: 200,
+                maximumBytes: 500 * 1024,
+                initialQuality: 80,
+                qualitySteps: [70, 60, 50, 40],
+                scaleSteps: [1.0, 0.75, 0.5, 0.35, 0.25],
+                minimumFallbackDimension: 100
+            )
+        }
     }
 }
 

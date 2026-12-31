@@ -563,8 +563,13 @@ internal func _createAgentTool(context: SubagentToolContext) -> AgentTool {
             maxForegroundTimeoutSeconds: limits.maxForegroundTimeoutSeconds
         ),
         parameters: parameters,
+        interruptible: context.backgroundManager != nil,
         execute: { toolCallId, args, cancellation, onUpdate in
-            try cancellation?.throwIfCancelled()
+            if cancellation?.isCancelled == true,
+               !(context.backgroundManager != nil && cancellation?.reason == "steering")
+            {
+                throw CodingToolError.aborted
+            }
             try registry.validate()
             let input = try parseAgentToolInput(args, limits: limits)
             let requestedType = input.subagentType
@@ -648,8 +653,13 @@ internal func _createAgentSendTool(context: SubagentToolContext) -> AgentTool {
         label: "agent send",
         description: description,
         parameters: parameters,
+        interruptible: context.backgroundManager != nil,
         execute: { toolCallId, args, cancellation, onUpdate in
-            try cancellation?.throwIfCancelled()
+            if cancellation?.isCancelled == true,
+               !(context.backgroundManager != nil && cancellation?.reason == "steering")
+            {
+                throw CodingToolError.aborted
+            }
             try context.registry.validate()
             let input = try parseAgentSendInput(args, limits: limits)
             switch try await claimFollowUpWaitingOutTransitions(
@@ -748,7 +758,11 @@ private func claimFollowUpWaitingOutTransitions(
             message: input.message
         )
         guard case .busy = claim, Date() < deadline else { return claim }
-        try cancellation?.throwIfCancelled()
+        if cancellation?.isCancelled == true,
+           !(context.backgroundManager != nil && cancellation?.reason == "steering")
+        {
+            throw CodingToolError.aborted
+        }
         try await Task.sleep(nanoseconds: 20_000_000)
     }
 }
@@ -1035,7 +1049,9 @@ private func runSubagentForegroundWithFlip(
     // parent tool call before the flip, the background manager after it.
     let runCancellation = CancellationHandle()
     let parentRegistration = cancellation?.onCancel { reason in
-        runCancellation.cancel(reason: reason ?? "aborted")
+        if reason != "steering" {
+            runCancellation.cancel(reason: reason ?? "aborted")
+        }
     }
     let completion = SubagentRunCompletion()
     Task.detached {
@@ -1054,7 +1070,7 @@ private func runSubagentForegroundWithFlip(
         }
     }
 
-    if let outcome = await completion.wait(upToSeconds: waitSeconds) {
+    if let outcome = await completion.wait(upToSeconds: waitSeconds, cancellation: cancellation) {
         // Settled within the cap: an ordinary foreground result.
         parentRegistration?.cancel()
         try? FileManager.default.removeItem(at: outputFile)
@@ -1078,7 +1094,8 @@ private func runSubagentForegroundWithFlip(
         }
     }
 
-    // Deadline: flip. From here the manager owns the child's lifecycle.
+    // Deadline or steering: flip. From here the manager owns the child's lifecycle.
+    let steered = (cancellation?.isCancelled == true && cancellation?.reason == "steering")
     relay.close()
     parentRegistration?.cancel()
     let spec = subagentBackgroundSpec(
@@ -1121,8 +1138,11 @@ private func runSubagentForegroundWithFlip(
         }
     )
     historyStore.attachTask(taskId, childSessionId: childSessionId)
+    let leadLine = steered
+        ? "Subagent \(launch.agentId) (\(definition.name)) was moved to the background with task id \(taskId) because a new message arrived while it was running. It is still running — no work was lost — and you will receive an internal runtime completion notification when it finishes."
+        : "Subagent \(launch.agentId) (\(definition.name)) exceeded the foreground timeout of \(waitSeconds)s and has been moved to the background with task id \(taskId). It is still running — no work was lost — and you will receive an internal runtime completion notification when it finishes."
     let body = """
-    Subagent \(launch.agentId) (\(definition.name)) exceeded the foreground timeout of \(waitSeconds)s and has been moved to the background with task id \(taskId). It is still running — no work was lost — and you will receive an internal runtime completion notification when it finishes.
+    \(leadLine)
     agent_id: \(launch.agentId)
     task_id: \(taskId)
     output_file: \(adoptedFile.path)
@@ -1133,6 +1153,7 @@ private func runSubagentForegroundWithFlip(
         content: [.text(TextContent(text: body))],
         details: .object([
             "status": .string("auto_backgrounded"),
+            "reason": .string(steered ? "steering" : "timeout"),
             "runner_state": .string(BackgroundTaskStatus.running.rawValue),
             "agent_id": .string(launch.agentId),
             "task_id": .string(taskId),
@@ -1151,7 +1172,9 @@ private func runSubagentForegroundWithFlip(
                 description: launch.description,
                 backgroundTaskId: taskId,
                 outputFile: adoptedFile.path,
-                message: "moved to background after \(waitSeconds)s foreground timeout"
+                message: steered
+                    ? "moved to background because a new message arrived"
+                    : "moved to background after \(waitSeconds)s foreground timeout"
             )),
         ],
         uiDisplay: [display]
@@ -2446,14 +2469,23 @@ private final class SubagentRunCompletion: Sendable {
         }
     }
 
-    /// Wait at most `seconds` for the outcome; `nil` when the deadline passes
-    /// first. The outcome stays available for a later unbounded `wait()`.
-    func wait(upToSeconds seconds: Int) async -> Outcome? {
+    /// Wait at most `seconds` for the outcome, or wake early on steering;
+    /// returns `nil` when the deadline or steering passes first. The outcome
+    /// stays available for a later unbounded `wait()`.
+    func wait(upToSeconds seconds: Int, cancellation: CancellationHandle? = nil) async -> Outcome? {
         if let ready = state.withLockedValue({ $0.outcome }) { return ready }
+        if cancellation?.isCancelled == true && cancellation?.reason == "steering" {
+            return nil
+        }
         let signal = SubagentSettleSignal()
         let deadline = Task {
             try? await Task.sleep(nanoseconds: UInt64(max(0, seconds)) * 1_000_000_000)
             signal.fire()
+        }
+        let steerReg = cancellation?.onCancel { reason in
+            if reason == "steering" {
+                signal.fire()
+            }
         }
         let observer = state.withLockedValue { state -> Outcome? in
             if let outcome = state.outcome { return outcome }
@@ -2462,10 +2494,12 @@ private final class SubagentRunCompletion: Sendable {
         }
         if let observer {
             deadline.cancel()
+            steerReg?.cancel()
             return observer
         }
         await signal.wait()
         deadline.cancel()
+        steerReg?.cancel()
         return state.withLockedValue { state in
             state.waiters.removeAll { $0 === signal }
             return state.outcome

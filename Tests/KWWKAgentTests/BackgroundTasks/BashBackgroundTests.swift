@@ -793,4 +793,103 @@ struct BashToolBackgroundTests {
             Issue.record("auto-backgrounded pipeline did not report an exit code")
         }
     }
+
+    @Test("steering flips a running foreground bash command to background without killing it")
+    func steeringFlipsForegroundBashToBackground() async throws {
+        let outputDir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: outputDir) }
+        let cwdDir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cwdDir) }
+        let releaseFile = cwdDir.appendingPathComponent("release-steer-bash")
+        let manager = BackgroundTaskManager(outputDir: outputDir)
+        let tool = createBashTool(cwd: cwdDir.path, options: BashToolOptions(
+            environment: testBashEnvironment,
+            defaultTimeoutSeconds: 60,
+            maxTimeoutSeconds: 60,
+            manager: manager,
+            sessionId: "steer-bash",
+            autoBackgroundOnTimeout: true,
+            hardTimeoutSeconds: 30
+        ))
+        #expect(tool.interruptible == true)
+
+        let cancellation = CancellationHandle()
+        let steerTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            cancellation.cancel(reason: "steering")
+        }
+        defer { steerTask.cancel() }
+
+        let started = Date()
+        let result = try await tool.execute(
+            "call-steer",
+            .object([
+                "command": .string("while [ ! -f \(shellQuote(releaseFile.path)) ]; do sleep 0.05; done; printf 'survived-steering\\n'"),
+                "description": .string("steerable foreground bash"),
+            ]),
+            cancellation,
+            nil
+        )
+        #expect(Date().timeIntervalSince(started) < 10)
+        guard case .object(let obj) = result.details ?? .null else {
+            Issue.record("expected details.object")
+            return
+        }
+        #expect(obj["status"] == .string("auto_backgrounded"))
+        #expect(obj["reason"] == .string("steering"))
+        guard case .string(let taskId) = obj["taskId"] ?? .null else {
+            Issue.record("expected taskId")
+            return
+        }
+
+        // Release the process and verify it runs to completion in background.
+        FileManager.default.createFile(atPath: releaseFile.path, contents: Data())
+        #expect(await awaitUntil(8_000) {
+            await manager.get(taskId)?.status.isTerminal == true
+        })
+        let snap = await manager.get(taskId)
+        #expect(snap?.status == .completed)
+        if let file = snap?.outputFile {
+            let contents = (try? String(contentsOfFile: file, encoding: .utf8)) ?? ""
+            #expect(contents.contains("survived-steering"))
+        }
+    }
+
+    @Test("hard abort still terminates a foreground bash command instead of flipping it")
+    func hardAbortTerminatesForegroundBash() async throws {
+        let outputDir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: outputDir) }
+        let cwdDir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: cwdDir) }
+        let manager = BackgroundTaskManager(outputDir: outputDir)
+        let tool = createBashTool(cwd: cwdDir.path, options: BashToolOptions(
+            environment: testBashEnvironment,
+            defaultTimeoutSeconds: 60,
+            maxTimeoutSeconds: 60,
+            manager: manager,
+            sessionId: "abort-bash",
+            autoBackgroundOnTimeout: true,
+            hardTimeoutSeconds: 30
+        ))
+
+        let cancellation = CancellationHandle()
+        let abortTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            cancellation.cancel(reason: "aborted")
+        }
+        defer { abortTask.cancel() }
+
+        do {
+            _ = try await tool.execute(
+                "call-abort",
+                .object(["command": .string("sleep 30")]),
+                cancellation,
+                nil
+            )
+            Issue.record("expected CodingToolError.aborted")
+        } catch let error as CodingToolError {
+            #expect(error == .aborted)
+        }
+        #expect(await manager.activeTaskIds(sessionId: "abort-bash").isEmpty)
+    }
 }

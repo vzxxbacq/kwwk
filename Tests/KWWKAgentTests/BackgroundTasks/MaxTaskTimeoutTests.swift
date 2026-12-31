@@ -604,6 +604,69 @@ struct MaxTaskTimeoutTests {
             Issue.record("expected child bash timeout description")
         }
     }
+
+    @Test("steering flips a running foreground subagent to background without cancelling it")
+    func steeringFlipsForegroundSubagentToBackground() async throws {
+        let faux = await registerFauxProvider()
+        defer { faux.unregister() }
+
+        let outputDir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: outputDir) }
+        let releaseFile = outputDir.appendingPathComponent("release-steered-child")
+        faux.setResponses([
+            .factory { _, _, _, _ in
+                while !FileManager.default.fileExists(atPath: releaseFile.path) {
+                    try await Task.sleep(nanoseconds: 50_000_000)
+                }
+                return yieldMessage("finished after steering")
+            },
+        ])
+        let manager = BackgroundTaskManager(outputDir: outputDir)
+        let tool = createAgentTool(
+            cwd: outputDir.path,
+            subagents: [slowSubagent()],
+            parentModel: faux.getModel(),
+            parentTools: .readOnly,
+            backgroundManager: manager,
+            sessionId: "parent-steer",
+            bashEnvironment: testBashEnvironment,
+            maxTaskTimeoutSeconds: 60
+        )
+        #expect(tool.interruptible == true)
+
+        let cancellation = CancellationHandle()
+        let steerTask = Task {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            cancellation.cancel(reason: "steering")
+        }
+        defer { steerTask.cancel() }
+
+        let started = Date()
+        let result = try await tool.execute(
+            "call-steer-child",
+            .object([
+                "description": .string("steerable child"),
+                "prompt": .string("keep working"),
+                "subagent_type": .string("slow"),
+                "run_in_background": .bool(false),
+            ]),
+            cancellation, nil
+        )
+        #expect(Date().timeIntervalSince(started) < 15)
+        #expect(detail(result, "status") == .string("auto_backgrounded"))
+        #expect(detail(result, "reason") == .string("steering"))
+        guard case .string(let taskId) = detail(result, "task_id") ?? .null else {
+            Issue.record("expected task_id")
+            return
+        }
+
+        FileManager.default.createFile(atPath: releaseFile.path, contents: Data())
+        #expect(await awaitUntil(10_000) {
+            await manager.get(taskId)?.status == .completed
+        })
+        let done = try #require(await manager.get(taskId))
+        #expect(done.outcome?.success == true)
+    }
 }
 
 private final class LockedBox<T: Sendable>: @unchecked Sendable {

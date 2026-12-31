@@ -155,8 +155,13 @@ public func createBashTool(cwd: String, options: BashToolOptions) -> AgentTool {
             defaultTimeoutSec: defaultTimeoutSec,
             maxTimeoutSec: maxTimeoutSec
         ),
+        interruptible: hasManager && autoBg,
         execute: { _, args, cancellation, _ in
-            try cancellation?.throwIfCancelled()
+            if cancellation?.isCancelled == true,
+               !(hasManager && autoBg && cancellation?.reason == "steering")
+            {
+                throw CodingToolError.aborted
+            }
             let input = try BashInput.parse(
                 args,
                 defaultTimeoutSec: defaultTimeoutSec,
@@ -220,15 +225,15 @@ private func bashToolDescription(
     let outputGuidance = "Inline output is already bounded. Do not append `head` or `tail` merely to truncate output; use them only when they are part of the command's actual intent."
     if hasManager {
         let hardLimit = hardTimeoutSec > 0 ? " Background runtime limit: \(hardTimeoutSec)s." : ""
-        let capNote = " No foreground command waits longer than \(maxTimeoutSec)s, whatever `timeout` says; anything slower is moved to the background at that point, so start commands you expect to outlast it with run_in_background=true."
+        let capNote = " No foreground command waits longer than \(maxTimeoutSec)s, whatever `timeout` says; slower commands or ones interrupted by a new message move to the background with no work lost."
         return """
         Execute a shell command. Runs in \(cwd) by default. Stdout and stderr are returned on completion.
 
         \(outputGuidance)
 
-        Long-running commands (installs, builds, test suites) should be started with run_in_background=true so the agent isn't blocked. The tool returns a task ID immediately; you will receive an internal runtime completion notification when the task finishes. Use task_list({}) for bounded live status and task_read({"task_id":"...","offset":0,"limit":8192}) for manager-authorized stdout/stderr inspection; for searching a large log, grep the raw output file whose path the tool reports. Do NOT poll or sleep merely to retrieve output.
+        Run commands in the foreground when you need their output before the next step. Use run_in_background=true when you have independent concurrent work to do while a long command (install, build, test suite) runs. Background commands return a task ID immediately and notify you on completion. Use task_list({}) for bounded live status and task_read({"task_id":"...","offset":0,"limit":8192}) for manager-authorized stdout/stderr inspection; for searching a large log, grep the raw output file whose path the tool reports. Do NOT poll or sleep merely to retrieve output.
 
-        Foreground commands that exceed the `timeout` are automatically moved to the background (the process keeps running — no work is lost) and you are notified on completion.\(capNote)\(hardLimit)
+        Foreground commands that exceed the `timeout` or are interrupted by a new incoming message are automatically moved to the background (the process keeps running — no work is lost) and you are notified on completion.\(capNote)\(hardLimit)
         """
     }
     return "Execute a shell command and return its output. Commands are limited to \(maxTimeoutSec)s of runtime, whatever `timeout` says; slower ones fail with a timeout. \(outputGuidance)"
@@ -901,7 +906,13 @@ private func runBashForegroundWithFlip(
         throw CodingToolError.commandFailed(stderr: error.displayDescription, exitCode: -1)
     }
     control.setPid(spawned.pid)
-    let cancelRegistration = cancellation?.onCancel { _ in control.terminate() }
+    let cancelRegistration = cancellation?.onCancel { reason in
+        // Hard aborts terminate the process group; incoming steering messages
+        // flip a still-running command to background instead of killing it.
+        if reason != "steering" {
+            control.terminate()
+        }
+    }
 
     let bundle = ForegroundBashExecution(
         spawned: spawned,
@@ -910,12 +921,15 @@ private func runBashForegroundWithFlip(
         startedAt: start
     )
 
-    let exit = await bundle.waitUpTo(seconds: input.timeoutSeconds)
+    let waitOutcome = await bundle.waitUpTo(
+        seconds: input.timeoutSeconds,
+        cancellation: cancellation
+    )
     // The run's handle only owns the foreground phase. Once the process has
     // exited or been adopted, a later abort of the run must not signal it.
     cancelRegistration?.cancel()
 
-    if let status = exit {
+    if case .exited(let status) = waitOutcome {
         // Completed within soft timeout. If the inline output had to be
         // truncated, the raw artifact stays on disk so the model can
         // grep/page the omitted middle — a build's first compile error
@@ -924,7 +938,7 @@ private func runBashForegroundWithFlip(
         if !output.truncated {
             _ = unlink(outputFile.path)
         }
-        if cancellation?.isCancelled == true {
+        if cancellation?.isCancelled == true, cancellation?.reason != "steering" {
             throw CodingToolError.aborted
         }
         let code = status.code
@@ -948,8 +962,14 @@ private func runBashForegroundWithFlip(
         )
     }
 
-    // Soft timeout fired. Flip to background — the process keeps running,
-    // its fds keep writing to outputFile, and the manager owns completion.
+    // Soft timeout or steering fired. Flip to background — the process keeps
+    // running, its fds keep writing to outputFile, and the manager owns completion.
+    let steered: Bool
+    if case .steered = waitOutcome {
+        steered = true
+    } else {
+        steered = false
+    }
     let spec = BackgroundTaskSpec(
         kind: "bash",
         label: input.description ?? bashShortLabel(input.command),
@@ -964,11 +984,17 @@ private func runBashForegroundWithFlip(
             await bundle.awaitAdoptedCompletion(cancellation: bgCancel)
         }
     )
-    let msg = "Command exceeded the foreground soft timeout of \(input.timeoutSeconds)s and has been moved to the background with task id \(taskId). The process is still running — no work was lost. You will receive an internal runtime completion notification when it completes. To inspect stdout/stderr, use task_read({\"task_id\":\"\(taskId)\",\"offset\":0,\"limit\":8192}); do NOT poll or sleep. The complete raw output lives at \(adoptedFile.path) (outside the workspace) — grepping that file directly also works, e.g. grep -n \"error:\" \(bashShellQuote(adoptedFile.path)). For commands you know will take long, set run_in_background=true from the start."
+    let msg: String
+    if steered {
+        msg = "Command was moved to the background with task id \(taskId) because a new message arrived while it was running. The process is still running — no work was lost. You will receive an internal runtime completion notification when it completes. To inspect stdout/stderr, use task_read({\"task_id\":\"\(taskId)\",\"offset\":0,\"limit\":8192}); do NOT poll or sleep. The complete raw output lives at \(adoptedFile.path) (outside the workspace) — grepping that file directly also works, e.g. grep -n \"error:\" \(bashShellQuote(adoptedFile.path))."
+    } else {
+        msg = "Command exceeded the foreground soft timeout of \(input.timeoutSeconds)s and has been moved to the background with task id \(taskId). The process is still running — no work was lost. You will receive an internal runtime completion notification when it completes. To inspect stdout/stderr, use task_read({\"task_id\":\"\(taskId)\",\"offset\":0,\"limit\":8192}); do NOT poll or sleep. The complete raw output lives at \(adoptedFile.path) (outside the workspace) — grepping that file directly also works, e.g. grep -n \"error:\" \(bashShellQuote(adoptedFile.path)). For commands you know will take long, set run_in_background=true from the start."
+    }
     return AgentToolResult(
         content: [.text(TextContent(text: msg))],
         details: .object([
             "status": .string("auto_backgrounded"),
+            "reason": .string(steered ? "steering" : "timeout"),
             "taskId": .string(taskId),
             "outputFile": .string(adoptedFile.path),
             "softTimeoutSeconds": .int(input.timeoutSeconds),
@@ -1035,16 +1061,42 @@ private final class ForegroundBashExecution: Sendable {
         self.startedAt = startedAt
     }
 
-    func waitUpTo(seconds: Int) async -> SpawnedBashProcess.ExitStatus? {
-        return await withCheckedContinuation { (cont: CheckedContinuation<SpawnedBashProcess.ExitStatus?, Never>) in
+    enum ForegroundWaitOutcome: Sendable {
+        case exited(SpawnedBashProcess.ExitStatus)
+        case softTimeout
+        case steered
+    }
+
+    func waitUpTo(seconds: Int, cancellation: CancellationHandle? = nil) async -> ForegroundWaitOutcome {
+        let alreadySteered = (cancellation?.isCancelled == true && cancellation?.reason == "steering")
+        let steerRegBox = NIOLockedValueBox<CancellationRegistration?>(nil)
+        let outcome = await withCheckedContinuation { (cont: CheckedContinuation<ForegroundWaitOutcome, Never>) in
             let oneShot = OneShotContinuation(cont)
             self.onExit { status in
-                oneShot.resume(returning: status)
+                oneShot.resume(returning: .exited(status))
             }
             DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(seconds)) {
-                oneShot.resume(returning: nil)
+                oneShot.resume(returning: .softTimeout)
+            }
+            if alreadySteered {
+                // Steering was already queued before this command started: give
+                // instant commands (ls, git status) a brief 500ms grace to return
+                // inline before flipping longer work to background.
+                let graceMs = min(500, max(0, seconds) * 1_000)
+                DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(graceMs)) {
+                    oneShot.resume(returning: .steered)
+                }
+            } else if let cancellation {
+                let reg = cancellation.onCancel { reason in
+                    if reason == "steering" {
+                        oneShot.resume(returning: .steered)
+                    }
+                }
+                steerRegBox.withLockedValue { $0 = reg }
             }
         }
+        steerRegBox.withLockedValue { $0 }?.cancel()
+        return outcome
     }
 
     func awaitAdoptedCompletion(cancellation: CancellationHandle) async -> BackgroundTaskOutcome {

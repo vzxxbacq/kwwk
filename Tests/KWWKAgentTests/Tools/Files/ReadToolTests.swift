@@ -181,8 +181,35 @@ struct ReadToolTests {
         let note = textOutput(result)
         #expect(note.contains(image.mimeType))
         #expect(note.contains("200x200"))
+        #expect(note.contains("detail=standard"))
         #expect(note.contains("original 1x1, displayed at 200x200"))
         #expect(note.contains("Multiply coordinates by 0.01"))
+    }
+
+    @Test("read tool respects detail=standard default and detail=high opt-in for large images")
+    func readImageDetailTiers() async throws {
+        let dir = makeTempDir()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("portrait.png")
+        try makeGrayscalePNG(width: 1200, height: 2400).write(to: file)
+
+        let tool = createReadTool(cwd: dir.path)
+
+        let standardRes = try await tool.execute("call-std", ["path": .string(file.path)], nil, nil)
+        let standardNote = textOutput(standardRes)
+        #expect(standardNote.contains("512x1024"))
+        #expect(standardNote.contains("detail=standard"))
+        #expect(standardNote.contains("detail=\"high\""))
+
+        let highRes = try await tool.execute("call-high", ["path": .string(file.path), "detail": .string("high")], nil, nil)
+        let highNote = textOutput(highRes)
+        #expect(highNote.contains("784x1568"))
+        #expect(highNote.contains("detail=high"))
+        #expect(!highNote.contains("Pass detail=\"high\""))
+
+        await #expect(throws: CodingToolError.self) {
+            _ = try await tool.execute("call-bad", ["path": .string(file.path), "detail": .string("ultra")], nil, nil)
+        }
     }
 
     @Test("surfaces image decode failure")
@@ -1054,4 +1081,68 @@ struct LSToolTests {
         #expect(output.contains("[timed out after 3s: showing 2 partial entries"))
         #expect(result.details?["timedOut"] == .bool(true))
     }
+}
+
+private func makeGrayscalePNG(width: Int, height: Int) -> Data {
+    func crc32(_ bytes: [UInt8]) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for b in bytes {
+            crc ^= UInt32(b)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (0xEDB8_8320 ^ (crc >> 1)) : (crc >> 1)
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+    func adler32(_ bytes: [UInt8]) -> UInt32 {
+        var s1: UInt32 = 1
+        var s2: UInt32 = 0
+        for b in bytes {
+            s1 = (s1 + UInt32(b)) % 65521
+            s2 = (s2 + s1) % 65521
+        }
+        return (s2 << 16) | s1
+    }
+    func be32(_ v: UInt32) -> [UInt8] {
+        [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+    }
+    func chunk(_ type: String, _ data: [UInt8]) -> [UInt8] {
+        let t = Array(type.utf8)
+        return be32(UInt32(data.count)) + t + data + be32(crc32(t + data))
+    }
+
+    let rowSize = 1 + width
+    var raw = [UInt8](repeating: 0, count: rowSize * height)
+    for y in 0..<height {
+        let base = y * rowSize
+        raw[base] = 0
+        raw[base + 1] = UInt8(y & 0xFF)
+    }
+    var zlib: [UInt8] = [0x78, 0x01]
+    var offset = 0
+    while offset < raw.count {
+        let len = min(65535, raw.count - offset)
+        let isFinal: UInt8 = (offset + len == raw.count) ? 1 : 0
+        zlib.append(isFinal)
+        let u16 = UInt16(len)
+        let nlen = ~u16
+        zlib.append(UInt8(u16 & 0xFF))
+        zlib.append(UInt8((u16 >> 8) & 0xFF))
+        zlib.append(UInt8(nlen & 0xFF))
+        zlib.append(UInt8((nlen >> 8) & 0xFF))
+        zlib.append(contentsOf: raw[offset..<(offset + len)])
+        offset += len
+    }
+    zlib.append(contentsOf: be32(adler32(raw)))
+
+    var ihdr: [UInt8] = []
+    ihdr += be32(UInt32(width))
+    ihdr += be32(UInt32(height))
+    ihdr += [8, 0, 0, 0, 0]
+
+    var out: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    out += chunk("IHDR", ihdr)
+    out += chunk("IDAT", zlib)
+    out += chunk("IEND", [])
+    return Data(out)
 }

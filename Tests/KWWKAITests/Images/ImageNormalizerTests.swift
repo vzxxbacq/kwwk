@@ -188,6 +188,95 @@ struct ImageNormalizerTests {
             )
         }
     }
+
+    @Test("standard detail caps long edge at 1024px while high detail caps at 1568px")
+    func detailProfilesCapLongEdge() throws {
+        // Synthesize a 1200x2400 uncompressed PNG (1:2 portrait screenshot).
+        let png = makeSolidPNG(width: 1200, height: 2400)
+
+        let standard = try ImageNormalizer.normalize(png, detail: .standard)
+        #expect(max(standard.width, standard.height) == 1024)
+        #expect(standard.width == 512)
+        #expect(standard.height == 1024)
+        #expect(standard.originalWidth == 1200)
+        #expect(standard.originalHeight == 2400)
+        #expect(standard.coordinateMappingNote?.contains("original 1200x2400, displayed at 512x1024") == true)
+
+        let high = try ImageNormalizer.normalize(png, detail: .high)
+        #expect(max(high.width, high.height) == 1568)
+        #expect(high.width == 784)
+        #expect(high.height == 1568)
+        #expect(high.originalWidth == 1200)
+        #expect(high.originalHeight == 2400)
+    }
+}
+
+private func makeSolidPNG(width: Int, height: Int) -> Data {
+    // Minimal valid uncompressed PNG using zlib stored blocks (no external deps).
+    func crc32(_ bytes: [UInt8]) -> UInt32 {
+        var crc: UInt32 = 0xFFFF_FFFF
+        for b in bytes {
+            crc ^= UInt32(b)
+            for _ in 0..<8 {
+                crc = (crc & 1) != 0 ? (0xEDB8_8320 ^ (crc >> 1)) : (crc >> 1)
+            }
+        }
+        return crc ^ 0xFFFF_FFFF
+    }
+    func adler32(_ bytes: [UInt8]) -> UInt32 {
+        var s1: UInt32 = 1
+        var s2: UInt32 = 0
+        for b in bytes {
+            s1 = (s1 + UInt32(b)) % 65521
+            s2 = (s2 + s1) % 65521
+        }
+        return (s2 << 16) | s1
+    }
+    func be32(_ v: UInt32) -> [UInt8] {
+        [UInt8((v >> 24) & 0xFF), UInt8((v >> 16) & 0xFF), UInt8((v >> 8) & 0xFF), UInt8(v & 0xFF)]
+    }
+    func chunk(_ type: String, _ data: [UInt8]) -> [UInt8] {
+        let t = Array(type.utf8)
+        return be32(UInt32(data.count)) + t + data + be32(crc32(t + data))
+    }
+
+    // 8-bit grayscale (color type 0): 1 filter byte + width bytes per row.
+    let rowSize = 1 + width
+    var raw = [UInt8](repeating: 0, count: rowSize * height)
+    for y in 0..<height {
+        let base = y * rowSize
+        raw[base] = 0 // filter None
+        raw[base + 1] = UInt8(y & 0xFF)
+    }
+
+    // Wrap raw in zlib stream using stored blocks (max 65535 bytes each).
+    var zlib: [UInt8] = [0x78, 0x01]
+    var offset = 0
+    while offset < raw.count {
+        let len = min(65535, raw.count - offset)
+        let isFinal: UInt8 = (offset + len == raw.count) ? 1 : 0
+        zlib.append(isFinal)
+        let u16 = UInt16(len)
+        let nlen = ~u16
+        zlib.append(UInt8(u16 & 0xFF))
+        zlib.append(UInt8((u16 >> 8) & 0xFF))
+        zlib.append(UInt8(nlen & 0xFF))
+        zlib.append(UInt8((nlen >> 8) & 0xFF))
+        zlib.append(contentsOf: raw[offset..<(offset + len)])
+        offset += len
+    }
+    zlib.append(contentsOf: be32(adler32(raw)))
+
+    var ihdr: [UInt8] = []
+    ihdr += be32(UInt32(width))
+    ihdr += be32(UInt32(height))
+    ihdr += [8, 0, 0, 0, 0] // 8-bit grayscale
+
+    var out: [UInt8] = [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]
+    out += chunk("IHDR", ihdr)
+    out += chunk("IDAT", zlib)
+    out += chunk("IEND", [])
+    return Data(out)
 }
 
 private let redPixelPNG = Data(base64Encoded:

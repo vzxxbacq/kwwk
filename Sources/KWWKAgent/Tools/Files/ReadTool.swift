@@ -7,17 +7,21 @@ public struct ReadToolOptions: Sendable {
     public var maxBytes: Int
     /// Lines returned when the call passes no `limit`.
     public var defaultLimit: Int
+    /// Image resolution used when `detail` is omitted on an image read.
+    public var defaultImageDetail: ImageDetail
 
     public init(
         operations: ReadOperations = LocalReadOperations(),
         maxLines: Int = Truncate.defaultMaxLines,
         maxBytes: Int = Truncate.defaultMaxBytes,
-        defaultLimit: Int = Truncate.readDefaultLimit
+        defaultLimit: Int = Truncate.readDefaultLimit,
+        defaultImageDetail: ImageDetail = .standard
     ) {
         self.operations = operations
         self.maxLines = maxLines
         self.maxBytes = maxBytes
         self.defaultLimit = defaultLimit
+        self.defaultImageDetail = defaultImageDetail
     }
 }
 
@@ -262,6 +266,11 @@ public func createReadTool(
             "path": ["type": "string", "description": "Path (relative or absolute) to the file."],
             "offset": ["type": "number", "description": "Line number to start reading from (1-indexed)."],
             "limit": ["type": "number", "description": "Maximum number of lines to read."],
+            "detail": [
+                "type": "string",
+                "enum": ["standard", "high"],
+                "description": "Image resolution when reading an image file: `standard` (default, up to 1024px long edge for routine layout/UI inspection) or `high` (up to 1568px for small text or fine pixel details).",
+            ],
         ],
         "required": ["path"],
     ]
@@ -270,11 +279,12 @@ public func createReadTool(
     let maxLines = options.maxLines
     let maxBytes = options.maxBytes
     let defaultLimit = min(options.defaultLimit, maxLines)
+    let defaultImageDetail = options.defaultImageDetail
 
     var tool = AgentTool(
         name: "read",
         label: "read",
-        description: "Read the contents of a text, image, or audio file. Without `limit` it returns up to \(defaultLimit) lines; use offset/limit for large files. Images are resized and recompressed before they enter the conversation.",
+        description: "Read the contents of a text, image, or audio file. Without `limit` it returns up to \(defaultLimit) lines; use offset/limit for large files. Images default to `detail=\"standard\"` (up to 1024px); pass `detail=\"high\"` (up to 1568px) to inspect small text or fine details.",
         parameters: parameters,
         execute: { _, args, cancellation, _ in
             try cancellation?.throwIfCancelled()
@@ -282,6 +292,16 @@ public func createReadTool(
                   case .string(let rawPath) = obj["path"] ?? .null else {
                 throw CodingToolError.invalidArgument("read: `path` is required")
             }
+            let imageDetail: ImageDetail = try {
+                guard let raw = obj["detail"], raw != .null else {
+                    return defaultImageDetail
+                }
+                guard case .string(let value) = raw,
+                      let parsed = ImageDetail(rawValue: value) else {
+                    throw CodingToolError.invalidArgument("read: `detail` must be \"standard\" or \"high\"")
+                }
+                return parsed
+            }()
             let offset: Int? = {
                 if case .int(let v) = obj["offset"] ?? .null { return v }
                 if case .double(let v) = obj["offset"] ?? .null { return clampedToolInt(v) }
@@ -304,10 +324,13 @@ public func createReadTool(
             // Image path.
             if try await ops.detectImageMimeType(absolutePath) != nil {
                 let buffer = try await ops.readFile(absolutePath)
-                let normalized = try ImageNormalizer.normalize(buffer)
-                var note = "Read image file [\(normalized.content.mimeType), \(normalized.width)x\(normalized.height), \(normalized.byteCount) bytes]"
+                let normalized = try ImageNormalizer.normalize(buffer, detail: imageDetail)
+                var note = "Read image file [\(normalized.content.mimeType), \(normalized.width)x\(normalized.height), \(normalized.byteCount) bytes, detail=\(imageDetail.rawValue)]"
                 if let coordinateMappingNote = normalized.coordinateMappingNote {
                     note += "\n\(coordinateMappingNote)"
+                }
+                if imageDetail == .standard && (normalized.width < normalized.originalWidth || normalized.height < normalized.originalHeight) {
+                    note += "\nPass detail=\"high\" to re-read at higher resolution if small text or fine details are unclear."
                 }
                 return AgentToolResult(
                     content: [
