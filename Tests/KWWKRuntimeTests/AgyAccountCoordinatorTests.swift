@@ -45,6 +45,31 @@ struct AgyAccountCoordinatorTests {
         #expect(b.accountID == "B")
     }
 
+    // A subprocess being spawned holds copies of every descriptor until its
+    // exec. Duplicates of the lock files stand in for that window.
+    @Test func releaseFreesLocksWhoseDescriptorsWereCopied() async throws {
+        defer { try? FileManager.default.removeItem(at: root) }
+        let c = try coordinator()
+        let lease = try await c.acquire(sessionID: "s", model: "m", accountIDs: ["A"], resuming: false)
+        var copies: [Int32] = []
+        defer { copies.forEach { _ = close($0) } }
+        for name in try FileManager.default.subpathsOfDirectory(atPath: root.path) where name.hasSuffix(".lock") {
+            var wanted = stat()
+            try #require(stat(root.appendingPathComponent(name).path, &wanted) == 0)
+            for descriptor in Int32(3)..<1024 {
+                var opened = stat()
+                guard fstat(descriptor, &opened) == 0,
+                      opened.st_dev == wanted.st_dev, opened.st_ino == wanted.st_ino,
+                      !copies.contains(descriptor) else { continue }
+                copies.append(dup(descriptor))
+            }
+        }
+        #expect(copies.count == 2)
+        lease.release()
+        let again = try await c.acquire(sessionID: "s", model: "m", accountIDs: ["A"], resuming: true)
+        again.release()
+    }
+
     @Test func concurrentLoadAndRelease() async throws {
         defer { try? FileManager.default.removeItem(at: root) }
         let leases = try await withThrowingTaskGroup(of: AgyAccountLease.self) { group in

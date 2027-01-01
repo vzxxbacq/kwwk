@@ -163,12 +163,16 @@ public struct AgyAccountCoordinator: Sendable {
 }
 
 /// Never unlink lock files: a waiter may already have opened the same inode.
-/// Closing the last reference releases the lock; subprocesses cannot inherit it.
+/// Unlock before closing: a subprocess being spawned elsewhere holds a copy of
+/// the descriptor until its exec, and the lock would outlive the close with it.
 private final class AgyFileLock: Sendable {
     private let descriptor: Int32
 
     private init(_ descriptor: Int32) { self.descriptor = descriptor }
-    deinit { _ = close(descriptor) }
+    deinit {
+        _ = flock(descriptor, LOCK_UN)
+        _ = close(descriptor)
+    }
 
     static func tryAcquire(_ url: URL) throws -> AgyFileLock? {
         let fd = open(url.path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
@@ -187,7 +191,7 @@ private final class AgyFileLock: Sendable {
         while true {
             try Task.checkCancellation()
             if let lock = try tryAcquire(url) { return lock }
-            try await Task.sleep(for: .milliseconds(10))
+            try await Task.sleep(nanoseconds: 10_000_000)
         }
     }
 }
